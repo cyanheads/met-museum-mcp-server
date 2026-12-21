@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.1](changelog/0.11.x/0.11.1.md) — 2026-12-21
+
+Redirected Met images load again, and the gallery reuses recent pages between requests.
+
 ## [0.11.0](changelog/0.11.x/0.11.0.md) — 2026-12-21
 
 Browse the Met collection in an interactive gallery and share a selected work with the model.

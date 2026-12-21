@@ -1,6 +1,6 @@
 # met-museum-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 16:54:35
+Generated on: 2026-12-21 17:44:53
 
 ```text
 met-museum-mcp-server/
@@ -173,6 +173,7 @@ met-museum-mcp-server/
 │   │       └── page-limit.ts
 │   ├── services/
 │   │   └── met/
+│   │       ├── image-url.ts
 │   │       ├── met-service.ts
 │   │       └── types.ts
 │   ├── utils/
@@ -183,7 +184,8 @@ met-museum-mcp-server/
 │   ├── config/
 │   │   └── server-config.test.ts
 │   ├── explorer/
-│   │   └── page.test.ts
+│   │   ├── page.test.ts
+│   │   └── view.test.ts
 │   ├── helpers/
 │   │   ├── read-markdown-text.test.ts
 │   │   └── read-markdown-text.ts
