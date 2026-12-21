@@ -1383,11 +1383,66 @@ describe('metGetObject', () => {
       expect(text).toContain('**Geography:** —\n');
     });
 
+    it('keeps numeric measurements and an unmeasured part through output validation', async () => {
+      mockGetObject.mockResolvedValue({
+        ...sparseRecord,
+        objectID: 23205,
+        measurements: [
+          {
+            elementName: 'Overall',
+            elementDescription: 'Backplate',
+            elementMeasurements: { Depth: 18.415037, Weight: 1.121, Width: 0 },
+          },
+          {
+            elementName: 'Mount',
+            elementDescription: '',
+            elementMeasurements: {},
+          },
+        ],
+      });
+
+      const called = await runToolContract(metGetObject, { objectIDs: [23205] });
+      expect(called.structuredContent).toMatchObject({
+        objects: [
+          {
+            measurements: [
+              { elementMeasurements: { Depth: 18.415037, Weight: 1.121, Width: 0 } },
+              { elementMeasurements: {} },
+            ],
+          },
+        ],
+      });
+      expect(contentText(called)).toContain(
+        '**Measurements:** Overall (Backplate): Depth 18.415037 cm, Weight 1.121 kg, Width 0 cm; Mount\n',
+      );
+    });
+
+    it('labels spatial axes and zero weight without inferring units from a partial name', () => {
+      const text = render({
+        ...sparseRecord,
+        measurements: [
+          {
+            elementName: 'Diameter',
+            elementDescription: '',
+            elementMeasurements: { Diameter: 7.47, Rim: 4.33, Circumference: 23.5, Radius: 3.735 },
+          },
+          {
+            elementName: 'Other',
+            elementDescription: '',
+            elementMeasurements: { Length: 2, Weight: 0, WeightClass: 1, constructor: 5 },
+          },
+        ],
+      });
+      expect(text).toContain(
+        '**Measurements:** Diameter: Diameter 7.47 cm, Rim 4.33 cm, Circumference 23.5 cm, Radius 3.735 cm; Other: Length 2 cm, Weight 0 kg, WeightClass 1 (unit unknown), constructor 5 (unit unknown)\n',
+      );
+    });
+
     it('renders every measurement element with its own axis keys', () => {
       const text = render(multiMeasurementRecord);
 
       expect(text).toContain(
-        '**Measurements:** Other (Depth nxt to boy): Depth 4.8; Other (Depth nxt to man): Depth 5.7; Overall: Height 17, Width 12.5',
+        '**Measurements:** Other (Depth nxt to boy): Depth 4.8 cm; Other (Depth nxt to man): Depth 5.7 cm; Overall: Height 17 cm, Width 12.5 cm',
       );
     });
 
@@ -1395,7 +1450,7 @@ describe('metGetObject', () => {
       const text = render(geographyRichRecord);
 
       expect(text).toContain(
-        '**Measurements:** Overall: Height 256.5405, Thickness 132.0803, Width 127.0003',
+        '**Measurements:** Overall: Height 256.5405 cm, Thickness 132.0803 cm, Width 127.0003 cm',
       );
       expect(text).not.toContain('Depth');
       expect(text).not.toContain('Length');
@@ -1419,7 +1474,9 @@ describe('metGetObject', () => {
         ],
       });
 
-      expect(text).toContain('**Measurements:** \\[Overall\\] (\\*sight\\*): Height_max 12');
+      expect(text).toContain(
+        '**Measurements:** \\[Overall\\] (\\*sight\\*): Height_max 12 (unit unknown)',
+      );
     });
   });
 
@@ -1670,7 +1727,7 @@ describe('metGetObject', () => {
         '**Geography:**',
         '**Geography:** France - e, Europe # f (City: Paris # g; Locale: Left > Bank)',
       ],
-      ['**Measurements:**', '**Measurements:** Sheet - h: Height 73.2, Width 93.4'],
+      ['**Measurements:**', '**Measurements:** Sheet - h: Height 73.2 cm, Width 93.4 cm'],
       ['**Tags:**', '**Tags:** Men > i, Women'],
       [
         '**Constituents:**',
@@ -2133,7 +2190,7 @@ describe('metGetObject', () => {
     });
 
     describe('unavailable — the record stays, the call succeeds', () => {
-      it('reports a 403, a non-image body, and a redirect unavailable, and still attaches the next image', async () => {
+      it('reports a 403, a non-image body, and a redirect unavailable and counts all three attempts', async () => {
         const ids = [437403, 467642, 286850, 100153];
         mockRecords(ids.map(cc0Record));
         fetchMock.mockImplementation(
@@ -2146,8 +2203,7 @@ describe('metGetObject', () => {
                   headers: { 'content-type': 'text/html' },
                 }),
               ),
-            // What fetch does with a 3xx under `redirect: 'error'`.
-            286850: () => Promise.reject(new TypeError('fetch failed: unexpected redirect')),
+            286850: () => Promise.resolve(Response.redirect('https://example.org/image.jpg', 302)),
           }),
         );
         const called = await imagesCall(ids);
@@ -2163,8 +2219,10 @@ describe('metGetObject', () => {
         ]);
         expect(called.content.map((block) => block.type)).toEqual(['text']);
         expect(contentText(called)).not.toContain('upstream_blocked');
+        expect(contentText(called)).toContain('**286850:** unavailable');
+        expect(fetchMock).toHaveBeenCalledTimes(3);
         for (const [, init] of fetchMock.mock.calls) {
-          expect((init as RequestInit).redirect).toBe('error');
+          expect((init as RequestInit).redirect).toBe('manual');
         }
       });
 

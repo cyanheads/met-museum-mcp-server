@@ -1,6 +1,6 @@
 # met-museum-mcp-server - Directory Structure
 
-Generated on: 2026-11-15 01:40:15
+Generated on: 2026-12-21 16:43:42
 
 ```text
 met-museum-mcp-server/
@@ -128,6 +128,11 @@ met-museum-mcp-server/
 │   └── tool-defs-analysis/
 │       └── SKILL.md
 ├── scripts/
+│   ├── explorer/
+│   │   ├── page.ts
+│   │   ├── sandbox.ts
+│   │   ├── view.html
+│   │   └── view.ts
 │   ├── build-changelog.ts
 │   ├── build.ts
 │   ├── check-dependency-specifiers.ts
@@ -156,11 +161,13 @@ met-museum-mcp-server/
 │   │   │   └── definitions/
 │   │   ├── resources/
 │   │   │   └── definitions/
+│   │   │       └── met-open-explorer-ui.app-resource.ts
 │   │   └── tools/
 │   │       ├── definitions/
 │   │       │   ├── met-get-object.tool.ts
 │   │       │   ├── met-list-departments.tool.ts
 │   │       │   ├── met-list-objects.tool.ts
+│   │       │   ├── met-open-explorer.app-tool.ts
 │   │       │   └── met-search-collections.tool.ts
 │   │       └── page-limit.ts
 │   ├── services/
@@ -174,6 +181,8 @@ met-museum-mcp-server/
 ├── tests/
 │   ├── config/
 │   │   └── server-config.test.ts
+│   ├── explorer/
+│   │   └── page.test.ts
 │   ├── helpers/
 │   │   ├── read-markdown-text.test.ts
 │   │   └── read-markdown-text.ts
@@ -195,6 +204,7 @@ met-museum-mcp-server/
 │   │   ├── met-get-object.tool.test.ts
 │   │   ├── met-list-departments.tool.test.ts
 │   │   ├── met-list-objects.tool.test.ts
+│   │   ├── met-open-explorer.app-tool.test.ts
 │   │   ├── met-search-collections.tool.test.ts
 │   │   ├── page-limit.test.ts
 │   │   └── tools-list-limit.test.ts
@@ -225,6 +235,7 @@ met-museum-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

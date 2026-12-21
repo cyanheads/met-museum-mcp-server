@@ -134,8 +134,7 @@ const IMAGE_ORIGIN = 'https://images.metmuseum.org';
 
 /** One image from `fetchImage`: base64 and MIME type for a content block, or why there is none. */
 export type ImageFetchResult =
-  | { ok: true; data: string; mimeType: string }
-  | { ok: false; detail: string };
+  { ok: true; data: string; mimeType: string } | { ok: false; detail: string };
 
 /** Input for the search method. */
 export interface SearchInput {

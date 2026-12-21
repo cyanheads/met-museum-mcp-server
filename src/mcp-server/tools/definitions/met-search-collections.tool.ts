@@ -18,6 +18,10 @@ import {
 /** Thousands-separated, so the window and a large total read alike in prose. */
 const count = (n: number) => n.toLocaleString('en-US');
 
+// The Met returns zero matches for any year outside the signed 32-bit range.
+const MIN_YEAR = -2_147_483_648;
+const MAX_YEAR = 2_147_483_647;
+
 /**
  * The filter parameters a search input set, by the names a caller passes them
  * under, in schema order. `matchField` counts: it narrows the match as a filter does.
@@ -46,7 +50,11 @@ function filtersUsed(input: Omit<SearchInput, 'q' | 'limit' | 'offset'>): string
  * it cannot end the notice's line; the notice's trailer render escapes it for
  * `content[]`, and `structuredContent` carries it raw.
  */
-function zeroMatchNotice(q: string, filters: string[], keywordMatches: number | null): string {
+function zeroMatchNotice(
+  { q, dateBegin, dateEnd }: SearchInput,
+  filters: string[],
+  keywordMatches: number | null,
+): string {
   const keyword = JSON.stringify(q);
   if (keywordMatches === 0) {
     const scope = filters.length > 0 ? ', even with no filter applied' : '';
@@ -65,9 +73,12 @@ function zeroMatchNotice(q: string, filters: string[], keywordMatches: number | 
   const geoLocation = filters.includes('geoLocation')
     ? ' geoLocation takes one place, whole and case-sensitive as the Met spells it ("Greece", "Japan"), so "greece" or a fragment such as "Gree" matches nothing.'
     : '';
-  const dates = filters.includes('dateBegin/dateEnd')
-    ? ' dateBegin/dateEnd keep only objects whose whole date span (objectBeginDate to objectEndDate on met_get_object) lies inside the window, and a "ca." date can be stored as a 20-year span, so widen the window.'
-    : '';
+  const dates =
+    dateBegin === MIN_YEAR && dateEnd === MAX_YEAR
+      ? ' The date window already spans the full range. Omit both dates to search without a date filter.'
+      : dateBegin != null
+        ? ' dateBegin/dateEnd keep only objects whose whole date span (objectBeginDate to objectEndDate on met_get_object) lies inside the window, and a "ca." date can be stored as a 20-year span, so widen the window.'
+        : '';
   return `${lead} Correct or drop ${one ? 'it' : 'them'}, then retry.${medium}${geoLocation}${dates}`;
 }
 
@@ -124,7 +135,7 @@ export const metSearchCollections = tool('met_search_collections', {
       .string()
       .min(1)
       .describe(
-        'Keyword query, matched across title, artist name, culture, medium, tags, and other text fields; matchField narrows the match to titles, tags, or artists and cultures. Broad terms return large ID sets. "*" matches every object, for a search narrowed by filters alone; paging still reaches only the first 10,000 matches. An accession number (e.g., "29.100.5") ranks its object first, with near-numbered objects after it — confirm the match from accessionNumber on met_get_object.',
+        'Keyword query, matched across title, artist name, culture, medium, tags, and other text fields; matchField narrows the match to titles, tags, or artists and cultures. Broad terms return large ID sets. "*" matches every object, for a search narrowed by filters alone; paging still reaches only the first 10,000 matches. Use the full accession number, including part letters (e.g., "17.87.3a, b"). A base number can rank nearby numbers ahead of the target. Retry with a known suffix or compare candidates to confirm the match from accessionNumber on met_get_object.',
       ),
     matchField: z
       .enum(['title', 'tags', 'artistOrCulture'])
@@ -185,14 +196,14 @@ export const metSearchCollections = tool('met_search_collections', {
       .int()
       .optional()
       .describe(
-        'First year of the date window, inclusive. Negative integers for BCE (e.g., -500 for 500 BCE). Requires dateEnd. The window keeps only objects whose whole date span (objectBeginDate to objectEndDate on met_get_object) lies inside it, so a span crossing either bound is excluded: a "ca." date can be stored as a 20-year span, so widen the window around a displayed year. A window spanning year 0 also matches undated records, whose dates read null on met_get_object.',
+        `First year of the date window, inclusive. Negative integers for BCE (e.g., -500 for 500 BCE). Requires dateEnd. The window keeps only objects whose whole date span (objectBeginDate to objectEndDate on met_get_object) lies inside it, so a span crossing either bound is excluded: a "ca." date can be stored as a 20-year span, so widen the window around a displayed year. A window spanning year 0 also matches undated records, whose dates read null on met_get_object. Each year is clamped to [${MIN_YEAR}, ${MAX_YEAR}] with a notice if adjusted.`,
       ),
     dateEnd: z
       .number()
       .int()
       .optional()
       .describe(
-        'Last year of the date window, inclusive. Negative integers for BCE. Requires dateBegin. The window keeps only objects whose whole date span (objectBeginDate to objectEndDate on met_get_object) lies inside it, so a span crossing either bound is excluded: a "ca." date can be stored as a 20-year span. A window spanning year 0 also matches undated records, whose dates read null on met_get_object.',
+        `Last year of the date window, inclusive. Negative integers for BCE. Requires dateBegin. The window keeps only objects whose whole date span (objectBeginDate to objectEndDate on met_get_object) lies inside it, so a span crossing either bound is excluded: a "ca." date can be stored as a 20-year span. A window spanning year 0 also matches undated records, whose dates read null on met_get_object. Each year is clamped to [${MIN_YEAR}, ${MAX_YEAR}] with a notice if adjusted.`,
       ),
     limit: pageLimitInput((clamped) =>
       clamped
@@ -251,7 +262,7 @@ export const metSearchCollections = tool('met_search_collections', {
       .string()
       .optional()
       .describe(
-        'Present when total is 0, when total exceeds 10,000, when a limit above 500 was read as a 500-ID page with matches still remaining, or when departmentId is 7 or 17; several apply as one string. For a limit above 500 it says the page was read with limit 500 and to continue from nextOffset. With total 0 it says whether the keyword matches nothing or the filters removed every match, naming the filters to correct or drop. Above 10,000 it states that only the first 10,000 matches are reachable by paging, and that filters or a more specific keyword bring the rest into reach. For departmentId 7 or 17 it states that total counts both departments and a page can hold fewer than limit IDs, or that the department filter could not be applied to this page.',
+        'Present when a date was clamped (with the requested and applied years), when total is 0, when total exceeds 10,000, when a limit above 500 was read as a 500-ID page with matches still remaining, or when departmentId is 7 or 17; several apply as one string. For a limit above 500 it says the page was read with limit 500 and to continue from nextOffset. With total 0 it says whether the keyword matches nothing or the filters removed every match, naming the filters to correct or drop. Above 10,000 it states that only the first 10,000 matches are reachable by paging, and that filters or a more specific keyword bring the rest into reach. For departmentId 7 or 17 it states that total counts both departments and a page can hold fewer than limit IDs, or that the department filter could not be applied to this page.',
       ),
     effectiveQuery: z
       .string()
@@ -422,30 +433,32 @@ export const metSearchCollections = tool('met_search_collections', {
       offset: input.offset,
     });
 
-    const result = await getMetService().search(
-      {
-        q: input.q,
-        limit: pageLimit,
-        offset: input.offset,
-        matchField: input.matchField,
-        hasImages: input.hasImages,
-        isHighlight: input.isHighlight,
-        isOnView: input.isOnView,
-        medium: input.medium,
-        departmentId: input.departmentId,
-        geoLocation: input.geoLocation,
-        dateBegin: input.dateBegin,
-        dateEnd: input.dateEnd,
-      },
-      ctx,
-      deadline,
-    );
-
-    /**
-     * Every notice this response carries, sent as one string: `ctx.enrich.notice`
-     * is last-wins, so a second source writing its own would replace the first.
-     */
+    // Use one query for the request and its echo. Each bound can cross either end.
+    const applied: SearchInput = {
+      q: input.q,
+      limit: pageLimit,
+      offset: input.offset,
+      matchField: input.matchField,
+      hasImages: input.hasImages,
+      isHighlight: input.isHighlight,
+      isOnView: input.isOnView,
+      medium: input.medium,
+      departmentId: input.departmentId,
+      geoLocation: input.geoLocation,
+      dateBegin: input.dateBegin,
+      dateEnd: input.dateEnd,
+    };
     const notices: string[] = [];
+    for (const field of ['dateBegin', 'dateEnd'] as const) {
+      const year = input[field];
+      if (year === undefined) continue;
+      const bounded = Math.max(MIN_YEAR, Math.min(year, MAX_YEAR));
+      if (bounded !== year) {
+        applied[field] = bounded;
+        notices.push(`${field} was clamped from ${year} to ${bounded}.`);
+      }
+    }
+    const result = await getMetService().search(applied, ctx, deadline);
 
     /**
      * Only when matches remain past the page: a page that already ends paging
@@ -465,10 +478,10 @@ export const metSearchCollections = tool('met_search_collections', {
      * already answers it.
      */
     if (result.total === 0) {
-      const filters = filtersUsed(input);
+      const filters = filtersUsed(applied);
       const keywordMatches =
         filters.length > 0 ? await getMetService().countKeywordMatches(input.q, ctx, deadline) : 0;
-      notices.push(zeroMatchNotice(input.q, filters, keywordMatches));
+      notices.push(zeroMatchNotice(applied, filters, keywordMatches));
     }
 
     if (result.total > SEARCH_RESULT_WINDOW) {
@@ -501,7 +514,7 @@ export const metSearchCollections = tool('met_search_collections', {
     }
 
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
-    ctx.enrich.echo(describeQuery(input));
+    ctx.enrich.echo(describeQuery(applied));
     return page;
   },
 

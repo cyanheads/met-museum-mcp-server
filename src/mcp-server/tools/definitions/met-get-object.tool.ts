@@ -94,6 +94,20 @@ const GeographySchema = z
     'Findspot detail beyond the top-level country and region, which are not repeated here. Every field is an empty string when the Met records nothing; population concentrates in the archaeological departments.',
   );
 
+/** The Met specifies units by physical quantity. Its axis names form an open set. */
+const measurementUnits = new Map<string, 'cm' | 'kg'>([
+  ['Height', 'cm'],
+  ['Width', 'cm'],
+  ['Depth', 'cm'],
+  ['Length', 'cm'],
+  ['Thickness', 'cm'],
+  ['Diameter', 'cm'],
+  ['Rim', 'cm'],
+  ['Radius', 'cm'],
+  ['Circumference', 'cm'],
+  ['Weight', 'kg'],
+]);
+
 const MeasurementSchema = z
   .object({
     elementName: z
@@ -866,7 +880,10 @@ export const metGetObject = tool('met_get_object', {
         ? obj.measurements
             .map((m) => {
               const axes = Object.entries(m.elementMeasurements)
-                .map(([axis, value]) => `${escapeMarkdown(axis)} ${value}`)
+                .map(
+                  ([axis, value]) =>
+                    `${escapeMarkdown(axis)} ${value} ${measurementUnits.get(axis) ?? '(unit unknown)'}`,
+                )
                 .join(', ');
               return `${escapeMarkdown(m.elementName)}${m.elementDescription ? ` (${escapeMarkdown(m.elementDescription)})` : ''}${axes ? `: ${axes}` : ''}`;
             })

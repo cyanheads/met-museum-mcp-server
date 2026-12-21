@@ -10,10 +10,11 @@
 | `met_list_objects` | Browse without a keyword: every object ID in one department, every object created or revised on or after a date, or both; ascending, paged with no depth limit | `departmentId`, `updatedSince`, `limit`, `offset` | `readOnlyHint: true`, `idempotentHint: true` |
 | `met_get_object` | Fetch full records for one or more object IDs (batch, concurrency-limited, partial-success), optionally with up to 3 CC0 images as image content | `objectIDs` (array, max 500; the first 20 distinct are fetched), `includeImages` | `readOnlyHint: true`, `idempotentHint: true` |
 | `met_list_departments` | Return the 19 curatorial departments with their IDs and display names | — | `readOnlyHint: true`, `idempotentHint: true` |
+| `met_open_explorer` | Open the collection gallery in an MCP Apps host | Optional `q`, `departmentId` and the other search filters | `readOnlyHint: true`, `idempotentHint: true` |
 
 ### Resources
 
-None defined. All data is reachable through the tool surface; the object-by-ID pattern doesn't add meaningful value as a stable resource URI beyond what `met_get_object` already provides. The published skill (below) adds `skill://met-museum-guide/SKILL.md`, which the SDK serves.
+`ui://met-open-explorer/app.html` supplies the gallery and detail view for `met_open_explorer` (Decision #8). The SDK also serves the published skill as `skill://met-museum-guide/SKILL.md`.
 
 ### Prompts
 
@@ -21,7 +22,7 @@ None. The domain is read-only research with no recurring interaction pattern tha
 
 ### Skills
 
-`met-museum-guide` (`skills/met-museum-guide/SKILL.md`), served with `createApp({ skills: 'skills' })` through `skills/list` and as `skill://met-museum-guide/SKILL.md` in `resources/list`. Its gates: fetch only the records an answer needs; read the attribution before naming a maker; pad date windows, then select by overlap; split a search past 10,000 matches; take a `geoLocation` match from the filter. See Decision #25.
+`met-museum-guide` (`skills/met-museum-guide/SKILL.md`), served with `createApp({ skills: 'skills' })` through `skills/list` and as `skill://met-museum-guide/SKILL.md` in `resources/list`. Its gates: fetch only the records an answer needs; read the attribution before naming a maker; pad date windows, then select by overlap; split a search past 10,000 matches; take a `geoLocation` match from the filter and avoid double-counting across `medium` values. See Decision #25.
 
 ---
 
@@ -49,7 +50,7 @@ Target users: art researchers, educators, students, designers sourcing CC0 image
 
 | Service | Wraps | Used By |
 |:--------|:------|:--------|
-| `MetService` | Met Collection API — search, object ID lists, object fetch, departments — and the Met image host, for `met_get_object`'s opt-in image content | All four tools |
+| `MetService` | Met Collection API — search, object ID lists, object fetch, departments — and the Met image host, for `met_get_object`'s opt-in image content | `met_list_departments`, `met_search_collections`, `met_list_objects`, `met_get_object` |
 
 ---
 
@@ -69,13 +70,14 @@ No API keys. The server needs no auth env vars for normal operation.
 
 ## Implementation Order
 
-1. Config (`src/config/server-config.ts`) — four optional env vars with defaults
+1. Config (`src/config/server-config.ts`) — five optional env vars with defaults
 2. `MetService` (`src/services/met/met-service.ts`) — `search()`, `listObjects()`, `getObject()`, `getDepartments()`, `getValidDepartmentIds()`, `countKeywordMatches()`, and `keepDepartmentMembers()`, with retry, the per-call deadline, firewall-block and 5xx-outage classification, and the cached object-ID lists
 3. `met_list_departments` — trivial; validates the service layer works end-to-end
 4. `met_search_collections` — exercises the search endpoint and output shaping
 5. `met_list_objects` — the keyword-less browse over `/v1/objects`, paged from the sorted, cached list
 6. `met_get_object` — batch path, partial-success output, concurrency gate
-7. Tests (`tests/`)
+7. `met_open_explorer` and its UI resource — the host calls the existing tools for each page
+8. Tests (`tests/`)
 
 ---
 
@@ -92,7 +94,7 @@ No API keys. The server needs no auth env vars for normal operation.
 ```ts
 z.object({
   q: z.string().min(1)
-    .describe('Keyword query, matched across title, artist name, culture, medium, tags, and other text fields; matchField narrows it to titles, tags, or artists and cultures. "*" matches every object, for a search narrowed by filters alone (still the first 10,000 matches). An accession number ranks its object first, near-numbered objects after it — confirm from accessionNumber on met_get_object.'),
+    .describe('Keyword query, matched across title, artist name, culture, medium, tags, and other text fields. matchField narrows the match to titles, tags, or artists and cultures. "*" matches every object for filter-only searches, still limited to the first 10,000 matches. Use the full accession number including part letters. A base number can rank nearby numbers ahead of the target. Retry with a known suffix or compare accessionNumber on met_get_object across candidates.'),
   matchField: z.enum(['title', 'tags', 'artistOrCulture']).optional()
     .describe('Restrict the keyword match to titles (title=true), subject tags (tags=true), or the attributed artist or the culture (artistOrCulture=true; qualified attributions such as "Style of" match, a sitter does not). Combines with every filter; no effect when q is "*".'),
   hasImages: z.boolean().optional()
@@ -108,9 +110,9 @@ z.object({
   geoLocation: z.array(z.string()).max(1).optional()
     .describe('One place, whole and case-sensitive as the Met spells it, as a one-element array. A different case, a fragment, a "|"-joined list, or an adjective ("Japanese") matches nothing; a matching record may show the place in none of its fields.'),
   dateBegin: z.number().int().optional()
-    .describe('First year of the window (inclusive; negative = BCE). Requires dateEnd. Only objects whose whole date span (objectBeginDate–objectEndDate) lies inside the window match; a "ca." date can be stored as a 20-year span, and a window spanning year 0 matches undated records.'),
+    .describe('First year of the window (inclusive; negative = BCE). Requires dateEnd. Only objects whose whole date span (objectBeginDate–objectEndDate) lies inside the window match; a "ca." date can be stored as a 20-year span, and a window spanning year 0 matches undated records. Out-of-range years are clamped to [-2147483648, 2147483647] with a notice.'),
   dateEnd: z.number().int().optional()
-    .describe('Last year of the window (inclusive; negative = BCE). Requires dateBegin. Same containment rule as dateBegin.'),
+    .describe('Last year of the window (inclusive; negative = BCE). Requires dateBegin. Same signed 32-bit clamp and containment rule as dateBegin.'),
   limit: z.number().int().min(1).default(20) // no maximum; .max(500) under MET_CLAMP_LIMITS=false (Decision #24)
     .describe('Page size, at most 500 IDs (the Met search maximum); a larger value reads a 500-ID page and the notice says so (Decision #24). Paging reaches only the first 10,000 matches; a page that would cross 10,000 is cut short there.'),
   offset: z.number().int().min(0).default(0)
@@ -138,7 +140,8 @@ z.object({
     .describe('The resolved offset. Nonzero and at or beyond min(total, 10,000), the page is empty because the offset ran past what paging reaches.'),
 })
 // enrichment: {
-//   notice?: string — limit above 500 with matches remaining past the page: the page was read with limit 500,
+//   notice?: string — each out-of-range year and its signed 32-bit replacement,
+//                     limit above 500 with matches remaining past the page: the page was read with limit 500,
 //                     continue from nextOffset (Decision #24);
 //                     total 0: the zero-match guidance, composed from the levers the call used, with a correction
 //                     for medium, geoLocation, and the date window (Decision #17);
@@ -146,7 +149,7 @@ z.object({
 //                     departments and a page can hold fewer than limit IDs, or the department filter could not
 //                     be applied (Decision #21). Every notice for one response is joined into one string;
 //                     content[] carries it escaped, so it reads back as written (Decision #17).
-//   effectiveQuery?: string — every success: q and each filter set, `name=` + JSON-encoded value, schema order,
+//   effectiveQuery?: string — every success: q and each filter as sent (including clamped years), `name=` + JSON-encoded value, schema order,
 //                     without limit/offset (`q="sunflower", medium="Paintings", departmentId=11`).
 // }
 ```
@@ -213,12 +216,14 @@ errors: [
 - Paging is upstream: `limit` caps at 500 (an absent one defaults to 100, so the service always sends it), a page is clipped where `offset + limit` crosses 10,000 (`q=horse&offset=9900&limit=500` → 100 IDs), and `total` stays the full count. Continuation fields are computed against `min(total, 10,000)`; a `total` above it adds an `enrichment.notice`.
 - Every advertised filter is honored: `hasImages` and `isOnView` on both arms (`q=sunflower`: `hasImages` 153/25 of 178), `isHighlight` on `true` only (`false` is ignored → 178), `medium` case-sensitively (`Paintings` 11, `Painting` 0, `paintings` 0), `departmentId`, a single `geoLocation`, and `dateBegin`+`dateEnd` together. A filtered result is a subset of the keyword's unfiltered matches — there is no query-independent floor on `/v1.1` (`q=zzzqqqxyz` plus any filter → 0).
 - `medium`, `geoLocation`, and the date window each match one exact value (2026-11-04). `geoLocation` is one whole, case-sensitive place: `q=vase` with `Greece` → 1,330, with `greece`, `GREECE`, `Gree`, or `Greece|France` → 0; `q=Hokusai` with `Japan` → 468, with `Japanese` → 0. The Met matches it against a place index `met_get_object` does not return (Known Limitations). `medium` is one object type (Decision #2): `q=Hokusai` with `Prints` / `Paintings` → 310 / 90, with `Prints|Paintings`, raw or `%7C` → 0, though the Met's API docs show that form. The date window is containment, not overlap: an object matches only when `objectBeginDate ≥ dateBegin` and `objectEndDate ≤ dateEnd`. `54305` (Hokusai, "ca. 1832", stored 1822–1842) is in `q=Hokusai` 1822–1842 (85) and absent from 1832–1832 (0), 1830–1835, 1822–1841, and 1823–1842; `q=*` with 0–0 → 1,390 undated records, stored 0–0 and null on `met_get_object`. Adjacent windows therefore don't partition a search: `q=Hokusai` 1800–1832 → 91 and 1833–1880 → 52, against 337 for 1800–1880, the only one of the three holding `54305`. Each description says so, and the zero-match notice adds a correction for each one it names (Decision #17).
+- A year outside the signed 32-bit range makes the Met return zero matches, even when the window spans the entire collection. Validate the original pair and order first so two out-of-range years cannot hide a reversed range. Clamp each year independently and send both. Dropping the filter would change the result set (`q=vase` returned 10,613 matches at the endpoints and 10,633 without dates on 2026-12-21). The page-size setting `MET_CLAMP_LIMITS` does not affect years.
 - `matchField` sends `title=true`, `tags=true`, or `artistOrCulture=true`, one flag per request (2026-10-04: `q=sunflower` → 36 and 23 of 178, each a subset of the 178; 2026-11-04: `q=Rembrandt` → 372 of 646 with `artistOrCulture`), composes with the filters (`title` with `hasImages=true` → 20, the intersection), and counts as a filter in the zero-match notice; the keyword-only count is sent without it. It has no effect on `q=*` (536,643 with or without `artistOrCulture`, 2026-11-04). See Decisions #1 and #4.
 - The search ignores `isPublicDomain` (`true`, `false`, and absent all → 178 for `q=sunflower`), repeats of `geoLocation` past the first (`France&Japan` → 35, the same as `France`), an unknown `departmentId`, and a blank value (`medium=` → 178). Each silently widens the search, which is why the tool drops `isPublicDomain`, caps `geoLocation` at one element, validates `departmentId`, and rejects blanks.
 - `departmentId` 7 (The Cloisters) and 17 (Medieval Art) answer one combined set: `q=tapestry` → the same 165 IDs in the same order for either, 40 on department 7's `/v1/objects` list (2,350 IDs) and 125 on 17's (7,129), no ID on both (2026-10-04). Each 7/17 page keeps the IDs on the requested department's list — the sorted, cached list `met_list_objects` pages, read after the search and only for a page holding IDs — while `total`, `remaining`, `truncated`, and `nextOffset` stay in the combined space, advancing by the positions the page read. A page can therefore hold fewer than `limit` IDs, or none, with `truncated: true`; the zero-match notice still keys on the Met's `total: 0` alone. Every 7/17 response carries a notice saying so, or, when the list cannot be loaded, that the page is unfiltered. Walked live in 60-ID pages: department 7 → 23 + 10 + 7 = 40 IDs, the Unicorn Tapestries (467638–467642) included, department 17 → 37 + 50 + 38 = 125, each walk reading positions 60 + 60 + 45 = 165 with one list request per department. Decision #21.
 - Tied relevance scores are ordered nondeterministically across requests, so an ID can occasionally repeat or be skipped at a page boundary. It can't be fixed across independent calls; the `offset` description discloses it.
 - Search relevance is basic keyword match — not semantic. Long queries do not improve results; shorter terms and filters do.
-- `q=*` matches the whole index and combines with the filters, which serves questions with no keyword that `met_list_objects` cannot filter for (highlight, on-view, images): `{ q: "*", isHighlight: true, isOnView: true, departmentId: 10 }` → 98 (2026-10-04), still inside the 10,000-match window. An accession number as `q` ranks its own object first and near-numbered neighbours after it (`29.100.5` → `436573`, accession `29.100.5`, first of 31), so the match is confirmed from `accessionNumber` on `met_get_object`. Both notes ride the `q` description and the server `instructions`; `q` stays required (Decision #15).
+- `q=*` matches the whole index and combines with the filters, which serves questions with no keyword that `met_list_objects` cannot filter for (highlight, on-view, images): `{ q: "*", isHighlight: true, isOnView: true, departmentId: 10 }` → 98 (2026-10-04), still inside the 10,000-match window. Both the `q` description and server `instructions` explain `"*"`. The keyword remains required (Decision #15).
+- Search preserves the Met’s ranking. On 2026-12-21, `17.87.3` ranked object 22631 last of 12, while `17.87.3a, b` returned that object alone. The `q` description recommends the full accession including part letters, retrying with a known suffix or comparing candidates’ `accessionNumber` values on `met_get_object`.
 
 ---
 
@@ -591,7 +596,7 @@ errors: [
 - Upstream catalog text is escaped at the `content[]` render boundary — real titles carry complete Markdown sequences. `structuredContent` keeps the raw value. Every field but `dimensions` goes through `escapeMarkdown` (`src/utils/markdown.ts`), which collapses a line break to a space (a hard break would end the `##` title heading or split a `|`-, `;`-, or `,`-joined line), then escapes the one remaining line with the framework's `escapeMarkdownInline`, so a CommonMark parse reads the collapsed value back exactly: edge spaces go out as `&#32;`, so a trailing run never ends a field's line in a hard break, and an entity-shaped `&` is escaped, so `&amp;` reads back as typed. **2026-11-14:** `escapeMarkdown` kept its own escape set until then, which left both of those through. `dimensions` goes through the framework's `escapeMarkdownInline` (`@cyanheads/mcp-ts-core/utils`), which writes each line break as a hard break (`\` + LF) and escapes a block marker that opens a later line, so a multi-part value keeps one line per part inside the record's paragraph. **2026-11-14:** `dimensions` collapsed like every other field until then, the choice of issue #18, made to keep `#`, `>`, `-`, `+` off a line start; that ran multi-part values (`Image:` / `Mount:` on `285835`, `Sheet:` / `Plate:` / `Image:` on `742412`) together on one line while `structuredContent` kept the breaks. The framework escaper keeps the breaks and still escapes those markers.
 - The nine URL-shaped fields (`objectURL`, `primaryImage`, `primaryImageSmall`, `additionalImages[]`, `objectWikidata_URL`, `tags[].AAT_URL`, `tags[].Wikidata_URL`, `constituents[].constituentULAN_URL`, `constituents[].constituentWikidata_URL`) are free catalog text, not identifiers — object `288322` sends `(not assigned)` in a constituent's ULAN field. Validate each with `isHttpUrl` before rendering: an `http`/`https` value becomes a link destination unescaped, anything else renders through the prose escaper. Escaping a destination is not an option — a backslash inside one breaks the link.
 - The nine findspot fields beyond `country`/`region` ship as a nested `geography` block, each defaulting to `''` when absent (see Decision #7). `country` and `region` stay top-level and are not duplicated into the block.
-- `measurements` is `null` on the wire when the Met records none — pass through as nullable like `tags`/`constituents`. Within a populated array, `elementDescription` is itself nullable on the wire (object `544683`'s `Overall` element) and normalizes to `''`; `elementMeasurements` is an open `Record<string, number>` because sibling elements of one record carry different axis keys, and its keys are upstream text, so `format()` escapes them alongside the element name and description.
+- `measurements` is `null` on the wire when the Met records none — pass through as nullable like `tags`/`constituents`. Within a populated array, `elementDescription` is itself nullable on the wire (object `544683`'s `Overall` element) and normalizes to `''`; `elementMeasurements` is an open `Record<string, number>` because sibling elements of one record carry different axis keys, and its keys are upstream text, so `format()` escapes them alongside the element name and description. The Met specifies centimeters for spatial dimensions and kilograms for weight. Text labels known spatial axes (including `Rim` on 254290) in `cm` and `Weight` in `kg`. Other axes keep the value with `(unit unknown)`. Structured values stay numeric.
 - Every record fetched among the first 20 distinct IDs is returned whole, in request order (see Decision #12), so the 20-ID cap is what bounds a response. The 20-record page Decision #12 measures came to 66,563 bytes of `structuredContent` and 44,981 of `content[]` text; twenty of the heaviest record sampled (`288322`, 7,438 bytes) would come to about 149 KB of `structuredContent`.
 - `includeImages` (default `false`) runs after the record fetches settle (Decision #22). Among the returned records, in request order, the first 3 with `hasCC0Image: true` have `primaryImageSmall` fetched by `MetService.fetchImage()`; each one that arrives becomes a text block `Image of object <objectID> (primaryImageSmall)` followed by `ctx.content.image(data, mimeType)`, emitted after all three settle so `content[]` keeps request order. `images[]` gives every returned record `attached`, `no_cc0_image`, `over_cap`, or `unavailable`, rendered as `## Images` after the failed and over-cap sections; failed and over-cap IDs get no entry. A fetch that fails still spends its slot. Off, nothing is fetched and the response carries no `images` field and no caption or image block.
 - `objectIDs` is de-duplicated before fetching, first occurrence keeping its position (see Decision #13), so a repeated ID is fetched once and appears in exactly one of `objects[]`/`failed[]`/`remainingIDs`.
@@ -694,6 +699,14 @@ Note: ID 20 does not exist — the sequence is not contiguous. Each record name 
 
 ---
 
+### `met_open_explorer`
+
+The optional inputs are `q`, `departmentId`, `matchField`, `hasImages`, `isHighlight`, `isOnView`, `medium`, `geoLocation`, `dateBegin` and `dateEnd`. The result carries `tool` and `seed` on both surfaces. With no input or only a department the view calls `met_list_objects`. A keyword or any other filter selects `met_search_collections`, with `q: "*"` when the keyword is omitted. Text clients can run the same calls.
+
+The view requests four IDs per page, follows `nextOffset` across short or empty pages (Decision #21), and calls `met_get_object` for the IDs returned. Records without thumbnails remain selectable. Sharing uses the selected record already in the view and requires a user action.
+
+---
+
 ## Domain Mapping
 
 | Noun | Operations | API Endpoint | Tool |
@@ -711,7 +724,9 @@ Note: ID 20 does not exist — the sequence is not contiguous. Each record name 
 
 **Browse chain:** `met_list_departments` → `met_list_objects` (IDs by department and/or update date) → `met_get_object`
 
-The object fetch is the only multi-upstream-call tool. For a batch of N IDs:
+**Gallery chain** — `met_open_explorer` → `met_list_objects` or `met_search_collections` → `met_get_object` through the host. Launching the view itself makes no Met request.
+
+For a batch of N object IDs, `met_get_object` makes these calls.
 
 | # | Call | Purpose | Concurrency |
 |:--|:-----|:--------|:------------|
@@ -790,9 +805,9 @@ The endpoint returns every object ID (502,828 on 2026-09-24). There is no practi
 
 **Decision.** All nine excluded fields ship, nested under `geography` rather than flattened, so nine sparse fields read as one block instead of nine top-level siblings. `country` and `region` stay exactly where they are and are **not** duplicated into the block — a second copy would force a choice about which is authoritative for no functional gain. Each field defaults to `''` when absent, and `format()` omits an empty one from the rendered Geography line rather than printing a placeholder for it; nine dashes would bury the two fields that usually are populated. Like every other field, the added cost is bounded by the 20-record cap (Decisions #5, #12).
 
-### 8. No resource definitions
+### 8. Serve the gallery as a UI resource
 
-Object-by-ID lookups are already first-class via `met_get_object`. The data is not naturally "injectable context" (it's fetched on demand, not a stable background reference). The small tool surface and the absence of deeply addressable sub-resources means resources would add implementation overhead with no workflow value for tool-only clients (which is the dominant client type).
+`ui://met-open-explorer/app.html` bundles the gallery and its SDK so the view needs no external scripts. Only `https://images.metmuseum.org` is allowed for external resources. Keeping searches and object fetches on the host’s existing tools preserves their paging, notices and failure handling. Object lookups stay on `met_get_object` because a second URI per object would duplicate that tool. A thumbnail that redirects to another origin stays unavailable, including redirects to `images2.metmuseum.org` seen on 23205, 22631 and 436573.
 
 ### 9. No prompt definitions
 
@@ -897,7 +912,7 @@ Rejected: an exact per-department `total` and dense pages, which needs every pag
 **Decision.** An `includeImages` input, default `false`, attaches the `primaryImageSmall` (web-large) rendition of the first 3 CC0 records among those returned, in request order, as `ctx.content` image blocks, each after a caption text block that carries no upstream text. An optional `images[]` output gives every returned record's outcome (`attached`, `no_cc0_image`, `over_cap`, `unavailable`), so both surfaces agree on what happened.
 
 - **Cap 3, counted in images.** The rendition is pixel-bounded (five CC0 records, 2026-10-04: long edge 599–625 px, 25.5–184.9 KB, 34–247 KB as base64), so its vision cost is roughly fixed while bytes vary sevenfold; three images run about 295 KB of base64 at the sampled mean and 740 KB at the maximum, and are enough for a side-by-side comparison. A code constant, not an env var: a deploy-tunable cap would drift the tool's response shape between environments. A fetch that fails keeps its slot, so which records are tried never depends on the network.
-- **Host pin.** Image URLs are free catalog text (object `288322` carries `(not assigned)` in a URL field), so a server-side fetch of whatever the field holds would let a record steer the hosted server's requests. `MetService.fetchImage()` requests a URL only when its parsed origin is exactly `https://images.metmuseum.org`, with `redirect: 'error'` so no redirect leaves that host; any other value is `unavailable` without a request. One attempt, no retry, its timeout the per-request timeout capped by the time left in the call's budget (Decision #18). A non-2xx, a non-`image/*` body, a redirect, a timeout, or a spent budget is `unavailable` and logged, never a failed call; a 403 from the image host is about one file, not Decision #19's firewall block. A caller abort still cancels the call.
+- **Host pin.** Image URLs are free catalog text (object `288322` carries `(not assigned)` in a URL field), so a server-side fetch of whatever the field holds would let a record steer the hosted server's requests. `MetService.fetchImage()` requests a URL only when its parsed origin is exactly `https://images.metmuseum.org`, with `redirect: 'error'`. The framework uses a manual redirect response to enforce that policy, so no redirect leaves that host. Any other URL is `unavailable` without a request. One attempt, no retry, its timeout the per-request timeout capped by the time left in the call's budget (Decision #18). A non-2xx, a non-`image/*` body, a redirect, a timeout, or a spent budget is `unavailable` and logged, never a failed call; a 403 from the image host is about one file, not Decision #19's firewall block. A caller abort still cancels the call.
 - **Bytes ride `content[]` only.** They never enter `structuredContent`. A client that hands the model only `structuredContent` will not show them, which the input description says.
 
 The 3 image fetches run concurrently: the cap bounds them, they go to the image CDN rather than the firewalled API, and running them in turn would stack their latencies inside the shared budget.

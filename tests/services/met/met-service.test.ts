@@ -1293,6 +1293,99 @@ describe('MetService', () => {
    * — schema, handler, output parse, `format()`, and the enrichment trailer — so
    * each case asserts what a client reads on both surfaces.
    */
+  describe('met_search_collections — date bounds and accession order', () => {
+    it.each([
+      [-2147483649, 0, -2147483648, 0],
+      [0, 2147483648, 0, 2147483647],
+      [-2147483650, -2147483649, -2147483648, -2147483648],
+      [2147483648, 2147483649, 2147483647, 2147483647],
+      [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, -2147483648, 2147483647],
+    ])(
+      'applies and discloses adjusted years for %i through %i',
+      async (dateBegin, dateEnd, begin, end) => {
+        fetchMock.mockImplementation(searchUpstream(1));
+        const result = await runToolContract(metSearchCollections, {
+          q: 'vase',
+          dateBegin,
+          dateEnd,
+          offset: 1,
+        });
+        const params = searchRequests(fetchMock)[0]?.searchParams;
+        expect(params?.get('dateBegin')).toBe(String(begin));
+        expect(params?.get('dateEnd')).toBe(String(end));
+        const effectiveQuery = `q="vase", dateBegin=${begin}, dateEnd=${end}`;
+        const notice = [
+          dateBegin !== begin && `dateBegin was clamped from ${dateBegin} to ${begin}.`,
+          dateEnd !== end && `dateEnd was clamped from ${dateEnd} to ${end}.`,
+        ]
+          .filter(Boolean)
+          .join(' ');
+        expect(result.structuredContent).toMatchObject({ effectiveQuery, notice, objectIDs: [] });
+        const text = readMarkdownText(textOf(result));
+        expect(text).toContain(notice);
+        expect(text).toContain(`Query: ${effectiveQuery}`);
+        expect(text).toContain('offset beyond result set');
+      },
+    );
+
+    it('keeps date, page size and reachable window notices together', async () => {
+      fetchMock.mockImplementation(searchUpstream(10613));
+      const result = await runToolContract(metSearchCollections, {
+        q: 'vase',
+        dateBegin: -2147483649,
+        dateEnd: 2147483648,
+        limit: 600,
+      });
+      expect(result.structuredContent).toMatchObject({ nextOffset: 500 });
+      for (const phrase of [
+        'dateBegin was clamped from -2147483649 to -2147483648',
+        'dateEnd was clamped from 2147483648 to 2147483647',
+        'limit 600 is above',
+        'first 10,000 of 10,613',
+      ]) {
+        expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(phrase) });
+        expect(readMarkdownText(textOf(result))).toContain(phrase);
+      }
+    });
+
+    it('keeps the Met ranking for a base accession number', async () => {
+      fetchMock.mockResolvedValue(jsonResponse({ total: 3, objectIDs: [10833, 909893, 22631] }));
+      const result = await runToolContract(metSearchCollections, { q: '17.87.3' });
+      expect(result.structuredContent).toMatchObject({ objectIDs: [10833, 909893, 22631] });
+      expect(textOf(result)).toContain('10833, 909893, 22631');
+    });
+
+    it.each([
+      [-2147483648, 2147483647],
+      [-500, 0],
+      [0, 0],
+    ])('forwards %i through %i unchanged without a notice', async (dateBegin, dateEnd) => {
+      fetchMock.mockImplementation(searchUpstream(1));
+      const result = await runToolContract(metSearchCollections, { q: 'vase', dateBegin, dateEnd });
+      const params = searchRequests(fetchMock)[0]?.searchParams;
+      expect(params?.get('dateBegin')).toBe(String(dateBegin));
+      expect(params?.get('dateEnd')).toBe(String(dateEnd));
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      const effectiveQuery = `q="vase", dateBegin=${dateBegin}, dateEnd=${dateEnd}`;
+      expect(result.structuredContent).toMatchObject({ effectiveQuery });
+      expect(readMarkdownText(textOf(result))).toContain(`Query: ${effectiveQuery}`);
+    });
+
+    it.each([
+      { dateEnd: 2147483648 },
+      { dateBegin: -2147483649 },
+      { dateBegin: 2147483649, dateEnd: 2147483648 },
+    ])('rejects invalid original dates %o before fetching', async (dates) => {
+      const result = await runToolContract(metSearchCollections, { q: 'vase', ...dates });
+      const hint = 'Provide both dateBegin and dateEnd as integer years, with dateBegin ≤ dateEnd.';
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_date_range', recovery: { hint } } },
+      });
+      expect(textOf(result)).toContain(hint);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
   describe('met_search_collections — the reachable window on both surfaces (#27)', () => {
     type Structured = Record<string, unknown> & { notice?: string };
 
@@ -1698,6 +1791,19 @@ describe('MetService', () => {
       ' geoLocation takes one place, whole and case-sensitive as the Met spells it ("Greece", "Japan"), so "greece" or a fragment such as "Gree" matches nothing.';
     const DATES_SENTENCE =
       ' dateBegin/dateEnd keep only objects whose whole date span (objectBeginDate to objectEndDate on met_get_object) lies inside the window, and a "ca." date can be stored as a 20-year span, so widen the window.';
+
+    it.each([
+      [-2147483649, 2147483648],
+      [-2147483648, 2147483647],
+    ])('does not suggest widening a full window (%i to %i)', async (dateBegin, dateEnd) => {
+      fetchMock.mockImplementation(routes({ [SEARCH_PATH]: searchByShape(0, 3) }));
+      const result = await runToolContract(metSearchCollections, { q: 'vase', dateBegin, dateEnd });
+      const { notice } = zeroOf(result);
+      expect(notice).toContain('filter removed every match: dateBegin/dateEnd');
+      expect(notice).not.toContain('widen');
+      if (dateEnd === 2147483648) expect(notice).toContain('dateEnd was clamped');
+      expect(readMarkdownText(textOf(result))).toContain(notice);
+    });
 
     it('an unfiltered miss gets the keyword notice and issues no extra request', async () => {
       fetchMock.mockImplementation(routes({ [SEARCH_PATH]: searchByShape(0, 0) }));
@@ -3119,7 +3225,7 @@ describe('MetService', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const [request, init] = fetchMock.mock.calls[0] ?? [];
       expect(String(request)).toBe(IMAGE_URL);
-      expect((init as RequestInit).redirect).toBe('error');
+      expect((init as RequestInit).redirect).toBe('manual');
     });
 
     it('takes the MIME type without its parameters', async () => {
@@ -3147,19 +3253,16 @@ describe('MetService', () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
-    it('refuses a redirect: fetch is told to error on one, and that error is unavailable', async () => {
-      // Real fetch semantics: under `redirect: 'error'` a 3xx rejects; under the
-      // default it would be followed to wherever the Location points.
-      fetchMock.mockImplementation((_request: unknown, init?: RequestInit) =>
-        init?.redirect === 'error'
-          ? Promise.reject(new TypeError('fetch failed'))
-          : Promise.resolve(imageResponse()),
-      );
-      const result = await getMetService().fetchImage(IMAGE_URL, ...call());
+    it.each([301, 302, 303, 307, 308] as const)(
+      'refuses HTTP %i without fetching the target',
+      async (status) => {
+        fetchMock.mockResolvedValueOnce(Response.redirect('https://example.org/image.jpg', status));
+        const result = await getMetService().fetchImage(IMAGE_URL, ...call());
 
-      expect(result).toMatchObject({ ok: false });
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-    });
+        expect(result).toMatchObject({ ok: false });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it.each([403, 404, 500, 503])(
       'reports HTTP %i unavailable after one attempt — no retry, never upstream_blocked',

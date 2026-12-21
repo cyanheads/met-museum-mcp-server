@@ -657,10 +657,13 @@ describe('metSearchCollections', () => {
     expect(description).toContain('first 10,000 matches');
   });
 
-  it('documents an accession number as ranking its object first, to confirm on met_get_object', () => {
+  it('explains how to confirm an accession when nearby numbers rank higher (#66)', () => {
     const { description } = metSearchCollections.input.shape.q;
     expect(description).toContain('accession number');
-    expect(description).toContain('near-numbered objects after it');
+    expect(description).toContain('full accession number, including part letters');
+    expect(description).toContain('rank nearby numbers ahead of the target');
+    expect(description).toContain('Retry with a known suffix or compare candidates');
+    expect(description).not.toContain('ranks its object first');
     expect(description).toContain('accessionNumber on met_get_object');
   });
 

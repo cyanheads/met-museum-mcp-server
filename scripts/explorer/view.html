@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Met Collection Explorer</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --panel: var(--color-background-secondary, light-dark(#f4f3f0, #242527));
+        --ink: var(--color-text-primary, light-dark(#221f1d, #f8f6ef));
+        --muted: var(--color-text-secondary, light-dark(#605b55, #bdbab5));
+        --line: var(--color-border-secondary, light-dark(#dad7d2, #474747));
+        --accent: var(--color-text-info, light-dark(#8f372b, #ffb3a2));
+        --radius: var(--border-radius-md, 10px);
+      }
+      * {
+        box-sizing: border-box;
+        min-width: 0;
+      }
+      body {
+        margin: 0;
+        padding: 14px;
+        font: 14px / 1.45 var(--font-sans, system-ui, sans-serif);
+        background: var(--color-background-primary, light-dark(#fff, #171819));
+        color: var(--ink);
+        overflow-wrap: anywhere;
+      }
+      h1,
+      h2 {
+        margin: 0;
+        font: 500 1.55rem / 1.25 var(--font-serif, Georgia, serif);
+      }
+      p {
+        margin: 0.45rem 0;
+      }
+      #seed,
+      small,
+      dt,
+      #notices,
+      summary {
+        color: var(--muted);
+        font-size: 0.82rem;
+      }
+      nav,
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      nav {
+        border-block: 1px solid var(--line);
+        margin: 12px 0;
+        padding: 8px 0;
+      }
+      button {
+        cursor: pointer;
+        border: 1px solid var(--line);
+        background: transparent;
+        color: inherit;
+        border-radius: var(--radius);
+        font: inherit;
+        padding: 7px 12px;
+      }
+      button:disabled {
+        cursor: default;
+        opacity: 0.5;
+      }
+      button:hover:enabled,
+      button[aria-pressed="true"] {
+        background: var(--panel);
+        border-color: var(--accent);
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      #grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 134px), 1fr));
+        gap: 10px;
+      }
+      #grid button {
+        padding: 7px;
+        text-align: left;
+        align-content: start;
+      }
+      figure {
+        display: grid;
+        place-items: center;
+        margin: 0 0 8px;
+        aspect-ratio: 1;
+        background: var(--panel);
+        color: var(--muted);
+        font-size: 0.8rem;
+        border-radius: calc(var(--radius) * 0.65);
+        overflow: hidden;
+      }
+      img {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        min-height: 0;
+      }
+      strong,
+      small {
+        display: block;
+      }
+      #detail:not(:empty) {
+        margin-top: 14px;
+        padding-top: 14px;
+        border-top: 1px solid var(--line);
+        display: grid;
+        grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+        gap: 16px;
+      }
+      #detail figure {
+        max-height: 360px;
+        width: 100%;
+      }
+      dl {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 4px 12px;
+      }
+      dd {
+        margin: 0;
+      }
+      summary {
+        cursor: pointer;
+        padding: 8px 0;
+      }
+      pre {
+        white-space: pre-wrap;
+        font-size: 0.8rem;
+      }
+      #errors,
+      #feedback {
+        white-space: pre-wrap;
+        color: var(--color-text-danger, light-dark(#983327, #ffb3a2));
+      }
+      #share {
+        background: var(--ink);
+        color: var(--color-background-primary, light-dark(#fff, #171819));
+      }
+      @media (max-width: 480px) {
+        #detail:not(:empty) {
+          display: block;
+        }
+        #grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        body {
+          padding: 9px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Met Collection Explorer</h1>
+    <p id="seed"></p>
+    <nav aria-label="Gallery pages">
+      <button type="button" id="previous" disabled>Previous</button>
+      <span id="status" role="status">Connecting…</span>
+      <button type="button" id="next" disabled>Next</button>
+    </nav>
+    <div id="errors" role="alert"></div>
+    <button type="button" id="retry" hidden>Retry page</button>
+    <section id="grid" aria-label="Works"></section>
+    <section id="detail" aria-label="Selected record"></section>
+    <div id="notices"></div>
+    <script type="module">
+      /* bundle */
+    </script>
+  </body>
+</html>
