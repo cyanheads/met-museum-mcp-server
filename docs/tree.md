@@ -1,6 +1,6 @@
 # met-museum-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 16:43:42
+Generated on: 2026-12-21 16:54:35
 
 ```text
 met-museum-mcp-server/
@@ -26,6 +26,7 @@ met-museum-mcp-server/
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.10.x/
+│   ├── 0.11.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/

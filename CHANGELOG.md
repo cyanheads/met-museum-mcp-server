@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.0](changelog/0.11.x/0.11.0.md) — 2026-12-21
+
+Browse the Met collection in an interactive gallery and share a selected work with the model.
+
 ## [0.10.1](changelog/0.10.x/0.10.1.md) — 2026-11-14
 
 met_get_object keeps a multi-line dimensions value's line breaks in content[], and every field value there reads back as written. medium is described as the Met's object-type grouping, not the classification field. mcp-ts-core ^0.13.22.
