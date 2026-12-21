@@ -3,7 +3,7 @@
  * @module services/met/met-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   JsonRpcErrorCode,
@@ -23,6 +23,7 @@ import {
 } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { decodeHtmlEntities } from '@/utils/html-entities.js';
+import { metImageUrl } from './image-url.js';
 import type {
   RawDepartmentsResponse,
   RawObjectRecord,
@@ -125,12 +126,11 @@ export function startCallDeadline(signal: AbortSignal): CallDeadline {
   return { deadlineAt: Date.now() + getServerConfig().callDeadlineMs, signal };
 }
 
-/**
- * The only origin `fetchImage` requests. A record's image URLs are free catalog
- * text, so fetching whatever the field holds would let a record point this
- * server's requests anywhere; pinning scheme and host closes that.
- */
-const IMAGE_ORIGIN = 'https://images.metmuseum.org';
+const IMAGE_REDIRECTS = [301, 302, 303, 307, 308];
+const ImageRedirect = z.object({
+  status: z.literal(IMAGE_REDIRECTS),
+  headers: z.object({ location: z.string().trim().min(1) }),
+});
 
 /** One image from `fetchImage`: base64 and MIME type for a content block, or why there is none. */
 export type ImageFetchResult =
@@ -802,33 +802,36 @@ export class MetService {
   }
 
   /**
-   * One image from the Met's image host, base64-encoded for an image content
-   * block. A single attempt, never retried: its timeout is the per-request
-   * timeout capped by what is left of the call's budget, and a redirect is
-   * refused rather than followed off the pinned host.
-   *
-   * A URL outside `IMAGE_ORIGIN`, a spent budget, any failed exchange, or a body
-   * that is not `image/*` comes back as `ok: false` — nothing is requested in
-   * the first two cases — so one image never fails a call. A 403 here is the
-   * image host's answer about one file, not the API firewall's
-   * `upstream_blocked`. A caller abort throws, so the call ends as cancelled.
+   * Fetch a rendition under one request timeout, including at most one pinned
+   * redirect. Image failures affect only that record. Caller cancellation still throws.
    */
   async fetchImage(url: string, ctx: Context, deadline: CallDeadline): Promise<ImageFetchResult> {
-    const target = URL.parse(url);
-    if (target?.origin !== IMAGE_ORIGIN) {
-      return { ok: false, detail: 'Not a URL on the Met image host, so it was not requested.' };
+    const target = metImageUrl(url);
+    if (!target) {
+      return { ok: false, detail: 'Not an allowed Met image URL, so it was not requested.' };
     }
-    const remainingMs = deadline.deadlineAt - Date.now();
+    const now = Date.now();
+    const remainingMs = Math.min(this.timeoutMs, deadline.deadlineAt - now);
     if (remainingMs <= 0) {
       return { ok: false, detail: "The call's time budget had run out, so it was not requested." };
     }
     try {
-      const response = await fetchWithTimeout(
-        target,
-        Math.min(this.timeoutMs, remainingMs),
-        withExtra(ctx, { endpoint: 'image' }),
-        { redirect: 'error', signal: deadline.signal },
-      );
+      const context = withExtra(ctx, { endpoint: 'image' });
+      const options = { redirect: 'manual', signal: deadline.signal } as const;
+      // Manual 3xx responses arrive as McpErrors. Inspect Location only on the first hop.
+      const response = await fetchWithTimeout(target, remainingMs, context, {
+        ...options,
+        expectedStatuses: IMAGE_REDIRECTS,
+        errorHeaders: ['location'],
+      }).catch((error: unknown) => {
+        if (!(error instanceof McpError) || deadline.signal.aborted) throw error;
+        const redirect = ImageRedirect.safeParse(error.data);
+        if (!redirect.success) throw error;
+        const next = metImageUrl(redirect.data.headers.location, target);
+        const leftMs = now + remainingMs - Date.now();
+        if (!next || leftMs <= 0) throw error;
+        return fetchWithTimeout(next, leftMs, context, options);
+      });
       const mimeType =
         response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '';
       if (!mimeType.startsWith('image/')) {

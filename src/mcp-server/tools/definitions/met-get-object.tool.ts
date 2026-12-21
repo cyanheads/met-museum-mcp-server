@@ -334,7 +334,7 @@ const IMAGE_CAP = 3;
 const ImageStatusSchema = z
   .enum(['attached', 'no_cc0_image', 'over_cap', 'unavailable'])
   .describe(
-    'attached: the image rides content[], after a caption naming the objectID. no_cc0_image: the record has no CC0 image, so nothing was fetched. over_cap: 3 earlier CC0 records took the image slots — request this ID among the first 3 CC0 records of another call to see its image. unavailable: the image host returned no image in time, or the URL was not on the Met image host.',
+    'attached: the image rides content[], after a caption naming the objectID. no_cc0_image: the record has no CC0 image, so nothing was fetched. over_cap: 3 earlier CC0 records took the image slots — request this ID among the first 3 CC0 records of another call to see its image. unavailable: no image arrived in time, or the URL or redirect was outside the allowed Met image origins.',
   );
 
 type ImageEntry = { objectID: number; status: z.infer<typeof ImageStatusSchema> };
@@ -351,9 +351,7 @@ async function attachImages(
   ctx: Context,
   deadline: CallDeadline,
 ): Promise<ImageEntry[]> {
-  // All at once: the cap bounds it at 3 requests, to the image host rather than
-  // the firewalled API, and one after another would stack their latencies
-  // inside the call's shared budget.
+  // Fetch the three renditions concurrently so their latencies don't stack.
   let slots = IMAGE_CAP;
   const fetched = await Promise.all(
     objects.map((obj) => {

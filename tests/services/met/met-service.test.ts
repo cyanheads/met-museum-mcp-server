@@ -3194,12 +3194,8 @@ describe('MetService', () => {
     });
   });
 
-  /**
-   * The image fetch behind met_get_object's includeImages: one attempt at the
-   * pinned image host, every failure an `ok: false` value rather than a throw —
-   * except the caller's own abort, which must still end the call.
-   */
-  describe('fetchImage — one rendition from the pinned image host (#36)', () => {
+  // Only caller cancellation ends the call. Other failures leave the record usable.
+  describe('fetchImage — one rendition from the pinned image origins (#36, #68)', () => {
     const IMAGE_URL = 'https://images.metmuseum.org/CRDImages/ep/web-large/DP145935.jpg';
     /** A JPEG's leading bytes — enough for a body whose encoding is checkable. */
     const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
@@ -3213,7 +3209,7 @@ describe('MetService', () => {
         init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
       });
 
-    it('returns the body base64-encoded with its MIME type, from one request that refuses redirects', async () => {
+    it('returns the body base64-encoded with its MIME type from one direct request', async () => {
       fetchMock.mockResolvedValue(imageResponse());
       const result = await getMetService().fetchImage(IMAGE_URL, ...call());
 
@@ -3226,6 +3222,14 @@ describe('MetService', () => {
       const [request, init] = fetchMock.mock.calls[0] ?? [];
       expect(String(request)).toBe(IMAGE_URL);
       expect((init as RequestInit).redirect).toBe('manual');
+    });
+
+    it('does not interpret a Location on a 200 as a redirect', async () => {
+      const response = imageResponse();
+      response.headers.set('Location', 'https://images2.metmuseum.org/other.jpg');
+      fetchMock.mockResolvedValueOnce(response);
+      expect(await getMetService().fetchImage(IMAGE_URL, ...call())).toMatchObject({ ok: true });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
     it('takes the MIME type without its parameters', async () => {
@@ -3243,6 +3247,8 @@ describe('MetService', () => {
       ['the http scheme', 'http://images.metmuseum.org/CRDImages/ep/web-large/DP1.jpg'],
       ['another port', 'https://images.metmuseum.org:8443/CRDImages/ep/web-large/DP1.jpg'],
       ['userinfo spelling the host', 'https://images.metmuseum.org@evil.example/DP1.jpg'],
+      ['credentials on the allowed host', 'https://x:y@images.metmuseum.org/image.jpg'],
+      ['a blob URL with an allowed inner origin', 'blob:https://images.metmuseum.org/image'],
       ['the API host', 'https://collectionapi.metmuseum.org/public/collection/v1/objects/1'],
       ['an empty field', ''],
       ['catalog text', '(not assigned)'],
@@ -3254,7 +3260,7 @@ describe('MetService', () => {
     });
 
     it.each([301, 302, 303, 307, 308] as const)(
-      'refuses HTTP %i without fetching the target',
+      'refuses an off-site HTTP %i without fetching the target',
       async (status) => {
         fetchMock.mockResolvedValueOnce(Response.redirect('https://example.org/image.jpg', status));
         const result = await getMetService().fetchImage(IMAGE_URL, ...call());
@@ -3263,6 +3269,84 @@ describe('MetService', () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
       },
     );
+
+    const secondary = 'https://images2.metmuseum.org/CRDImages/ep/web-large/DP145935.jpg';
+
+    it.each([301, 302, 303, 307, 308] as const)('follows a pinned HTTP %i once', async (status) => {
+      fetchMock
+        .mockResolvedValueOnce(Response.redirect(secondary, status))
+        .mockResolvedValueOnce(imageResponse());
+      expect(await getMetService().fetchImage(IMAGE_URL, ...call())).toEqual({
+        ok: true,
+        data: Buffer.from(JPEG).toString('base64'),
+        mimeType: 'image/jpeg',
+      });
+      expect(fetchMock.mock.calls.map(([url, init]) => [String(url), init.redirect])).toEqual([
+        [IMAGE_URL, 'manual'],
+        [secondary, 'manual'],
+      ]);
+    });
+
+    it('resolves a relative redirect from the second origin and refuses another hop', async () => {
+      fetchMock
+        .mockResolvedValueOnce(
+          new Response(null, { status: 302, headers: { location: '/other.jpg' } }),
+        )
+        .mockResolvedValueOnce(Response.redirect(IMAGE_URL));
+      expect(await getMetService().fetchImage(secondary, ...call())).toMatchObject({ ok: false });
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        secondary,
+        'https://images2.metmuseum.org/other.jpg',
+      ]);
+    });
+
+    it.each([
+      [302, 'http://images2.metmuseum.org/x'],
+      [302, 'https://images2.metmuseum.org:8443/x'],
+      [302, 'https://a:b@images2.metmuseum.org/x'],
+      [302, 'https://images2.metmuseum.org.evil.example/x'],
+      [302, 'blob:https://images2.metmuseum.org/x'],
+      [302, 'http://['],
+      [302, ''],
+      [304, secondary],
+      [429, secondary],
+    ] as const)('does not follow status %i with location %s', async (status, location) => {
+      fetchMock.mockResolvedValueOnce(new Response(null, { status, headers: { location } }));
+      expect(await getMetService().fetchImage(IMAGE_URL, ...call())).toMatchObject({ ok: false });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([250, 30_000])(
+      'shares the request timeout and %i ms call budget across both hops',
+      async (ms) => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        const ctx = createMockContext();
+        const deadlineAt = Date.now() + ms;
+        fetchMock.mockImplementationOnce(async () => {
+          vi.setSystemTime(Date.now() + Math.min(ms, 10_000));
+          return Response.redirect(secondary);
+        });
+        expect(
+          await getMetService().fetchImage(IMAGE_URL, ctx, { deadlineAt, signal: ctx.signal }),
+        ).toMatchObject({ ok: false });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('propagates cancellation on the redirected request', async () => {
+      const controller = new AbortController();
+      const ctx = createMockContext({ signal: controller.signal });
+      fetchMock
+        .mockResolvedValueOnce(Response.redirect(secondary))
+        .mockImplementationOnce((request, init) => {
+          const pending = neverAnswers(request, init);
+          controller.abort();
+          return pending;
+        });
+      await expect(getMetService().fetchImage(IMAGE_URL, ...call(ctx))).rejects.toMatchObject({
+        code: JsonRpcErrorCode.RequestCancelled,
+      });
+    });
 
     it.each([403, 404, 500, 503])(
       'reports HTTP %i unavailable after one attempt — no retry, never upstream_blocked',

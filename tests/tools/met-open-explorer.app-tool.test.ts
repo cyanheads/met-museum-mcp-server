@@ -14,7 +14,7 @@ vi.mock('@cyanheads/mcp-ts-core', async (importActual) => ({
   createApp,
 }));
 
-it('pairs a fixed gallery with the image host as its only CSP exception', async () => {
+it('pairs a fixed gallery with only the two Met image origins as CSP exceptions', async () => {
   await import('@/index.js');
   expect(createApp).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -26,7 +26,7 @@ it('pairs a fixed gallery with the image host as its only CSP exception', async 
   expect(metOpenExplorerUi.uriTemplate).toBe('ui://met-open-explorer/app.html');
   expect(metOpenExplorerUi.mimeType).toBe('text/html;profile=mcp-app');
   expect(metOpenExplorerUi._meta?.ui).toEqual({
-    csp: { resourceDomains: ['https://images.metmuseum.org'] },
+    csp: { resourceDomains: ['https://images.metmuseum.org', 'https://images2.metmuseum.org'] },
   });
 });
 

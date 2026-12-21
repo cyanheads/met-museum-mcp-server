@@ -11,7 +11,8 @@ import {
   applyHostStyleVariables,
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
-import { type Artwork, launch, loadPage, share } from './page.js';
+import { metImageUrl } from '../../src/services/met/image-url.js';
+import { type Artwork, launch, loadPage, loadRecords, share } from './page.js';
 
 const app = new App({ name: 'Met Collection Explorer', version: '1.0.0' });
 function required<T extends HTMLElement = HTMLElement>(selector: string) {
@@ -36,14 +37,8 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = '') {
 
 function picture(work: Artwork) {
   const frame = element('figure', 'No preview');
-  const url = work.primaryImageSmall && URL.parse(work.primaryImageSmall);
-  if (
-    url &&
-    url.protocol === 'https:' &&
-    url.origin === 'https://images.metmuseum.org' &&
-    !url.username &&
-    !url.password
-  ) {
+  const url = work.primaryImageSmall && metImageUrl(work.primaryImageSmall);
+  if (url) {
     const img = element('img');
     img.alt = work.title || `Object ${work.objectID}`;
     img.referrerPolicy = 'no-referrer';
@@ -119,8 +114,17 @@ function card(work: Artwork) {
   return button;
 }
 
+// One full search page normally costs five Met API requests.
+const PAGE_INTERVAL_MS = 60_000;
+const MAX_CACHED_PAGES = 20;
 let active: AbortController | undefined;
+let countdown: number | undefined;
 function clearPage() {
+  window.clearTimeout(countdown);
+  previous.onclick = next.onclick = retry.onclick = null;
+  previous.textContent = 'Previous';
+  next.textContent = 'Next';
+  retry.textContent = 'Retry page';
   previous.disabled = next.disabled = true;
   retry.hidden = true;
   grid.replaceChildren();
@@ -146,14 +150,49 @@ app.ontoolresult = async (reply) => {
     const controller = new AbortController();
     active = controller;
     const history: number[] = [];
-    async function show(offset: number) {
+    const pages = new Map<number, Awaited<ReturnType<typeof loadPage>>>();
+    let readyAt = 0;
+
+    function controls(cursor: number | null) {
+      const seconds = Math.ceil((readyAt - performance.now()) / 1000);
+      function update(
+        button: HTMLButtonElement,
+        label: string,
+        available: boolean,
+        cached = false,
+      ) {
+        const waiting = seconds > 0 && available && !cached;
+        button.disabled = !available || waiting;
+        button.textContent = waiting ? `${label} (${seconds}s)` : label;
+        return waiting;
+      }
+      const prior = history.at(-1);
+      const back = update(
+        previous,
+        'Previous',
+        prior !== undefined,
+        prior !== undefined && pages.has(prior),
+      );
+      const forward = update(next, 'Next', cursor !== null, cursor !== null && pages.has(cursor));
+      const again = update(retry, 'Retry page', !retry.hidden);
+      if (back || forward || again) countdown = window.setTimeout(() => controls(cursor), 1000);
+    }
+
+    async function show(offset: number, refresh = false) {
       clearPage();
       status.textContent = 'Loading works…';
-      retry.onclick = () => show(offset);
-      previous.onclick = () => show(history.pop() ?? 0);
+      let page = pages.get(offset);
+      const request = !page || refresh;
       try {
-        const page = await loadPage(app, start, offset, controller.signal);
+        if (!page) page = await loadPage(app, start, offset, controller.signal);
+        else if (refresh) page = await loadRecords(app, page, controller.signal);
         if (controller.signal.aborted) return;
+        pages.delete(offset);
+        pages.set(offset, page);
+        if (pages.size > MAX_CACHED_PAGES) {
+          const oldest = pages.keys().next();
+          if (!oldest.done) pages.delete(oldest.value);
+        }
         status.textContent =
           page.total === 0
             ? 'No matches'
@@ -166,7 +205,6 @@ app.ontoolresult = async (reply) => {
         retry.hidden = !page.errors.length;
         const cursor = page.nextOffset;
         if (cursor !== null) {
-          next.disabled = false;
           next.onclick = () => {
             history.push(offset);
             return show(cursor);
@@ -177,7 +215,10 @@ app.ontoolresult = async (reply) => {
         failure(error);
         retry.hidden = false;
       }
-      previous.disabled = history.length === 0;
+      if (request) readyAt = performance.now() + PAGE_INTERVAL_MS;
+      retry.onclick = () => show(offset, true);
+      previous.onclick = () => show(history.pop() ?? 0);
+      controls(page?.nextOffset ?? null);
     }
     await show(0);
   } catch (error) {

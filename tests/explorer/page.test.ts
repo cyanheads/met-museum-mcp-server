@@ -4,7 +4,7 @@
  */
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { expect, it, vi } from 'vitest';
-import { launch, loadPage, share } from '../../scripts/explorer/page.js';
+import { launch, loadPage, loadRecords, share } from '../../scripts/explorer/page.js';
 
 const start = { tool: 'met_search_collections', seed: { q: '*', departmentId: 7 } } as const;
 const signal = new AbortController().signal;
@@ -73,6 +73,22 @@ it.each([
     errors: [],
   });
   expect(callServerTool).toHaveBeenCalledTimes(1);
+});
+
+it('retains successful records across failed retries and restores page order on recovery', async () => {
+  const callServerTool = vi
+    .fn<App['callServerTool']>()
+    .mockRejectedValueOnce(new Error('Offline'))
+    .mockResolvedValueOnce(reply({ objects: [{ objectID: 4 }], failed: [] }));
+  const partial = { ...page, objectIDs: [4, 3], objects: [work] };
+  const failed = await loadRecords({ callServerTool }, partial, signal);
+  expect(failed.objects).toEqual([work]);
+  expect(failed.errors).toEqual(['Could not load records for 4. Offline']);
+  const recovered = await loadRecords({ callServerTool }, failed, signal);
+  expect(recovered.objects).toEqual([{ objectID: 4 }, work]);
+  expect(recovered.errors).toEqual([]);
+  expect(recovered.notices).toEqual(['Combined count.']);
+  expect(recovered.nextOffset).toBe(16);
 });
 
 it('keeps a full page usable when its records fail', async () => {

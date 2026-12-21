@@ -50,7 +50,7 @@ Target users: art researchers, educators, students, designers sourcing CC0 image
 
 | Service | Wraps | Used By |
 |:--------|:------|:--------|
-| `MetService` | Met Collection API — search, object ID lists, object fetch, departments — and the Met image host, for `met_get_object`'s opt-in image content | `met_list_departments`, `met_search_collections`, `met_list_objects`, `met_get_object` |
+| `MetService` | Met Collection API — search, object ID lists, object fetch, departments — and the Met image hosts for `met_get_object`'s opt-in image content | `met_list_departments`, `met_search_collections`, `met_list_objects`, `met_get_object` |
 
 ---
 
@@ -76,7 +76,7 @@ No API keys. The server needs no auth env vars for normal operation.
 4. `met_search_collections` — exercises the search endpoint and output shaping
 5. `met_list_objects` — the keyword-less browse over `/v1/objects`, paged from the sorted, cached list
 6. `met_get_object` — batch path, partial-success output, concurrency gate
-7. `met_open_explorer` and its UI resource — the host calls the existing tools for each page
+7. `met_open_explorer` and its UI resource — the host calls the existing tools for uncached pages
 8. Tests (`tests/`)
 
 ---
@@ -513,7 +513,7 @@ z.object({
     objectID: z.number().int()
       .describe('Object ID of a returned record.'),
     status: z.enum(['attached', 'no_cc0_image', 'over_cap', 'unavailable'])
-      .describe('attached: the image rides content[], after a caption naming the objectID. no_cc0_image: the record has no CC0 image, so nothing was fetched. over_cap: 3 earlier CC0 records took the image slots — request this ID among the first 3 CC0 records of another call to see its image. unavailable: the image host returned no image in time, or the URL was not on the Met image host.'),
+      .describe('attached: the image rides content[], after a caption naming the objectID. no_cc0_image: the record has no CC0 image, so nothing was fetched. over_cap: 3 earlier CC0 records took the image slots — request this ID among the first 3 CC0 records of another call to see its image. unavailable: no image arrived in time, or the URL or redirect was outside the allowed Met image origins.'),
   })).optional()
     .describe('Image outcome for each record in objects[], in request order; failed[] and remainingIDs get no entry. Present only when includeImages is true.'),
 })
@@ -724,14 +724,14 @@ The view requests four IDs per page, follows `nextOffset` across short or empty 
 
 **Browse chain:** `met_list_departments` → `met_list_objects` (IDs by department and/or update date) → `met_get_object`
 
-**Gallery chain** — `met_open_explorer` → `met_list_objects` or `met_search_collections` → `met_get_object` through the host. Launching the view itself makes no Met request.
+**Gallery chain** — `met_open_explorer` → `met_list_objects` or `met_search_collections` → `met_get_object` through the host. The launch tool returns the seed without contacting the Met. The view requests the first page when the host delivers the seed.
 
 For a batch of N object IDs, `met_get_object` makes these calls.
 
 | # | Call | Purpose | Concurrency |
 |:--|:-----|:--------|:------------|
 | 1…N | `GET /v1/objects/{id}` | Fetch full record per ID | Up to `MET_BATCH_CONCURRENCY` in parallel |
-| +1…3 | `GET https://images.metmuseum.org/…` (`includeImages` only) | `primaryImageSmall` of the first 3 returned CC0 records | All at once, after the record fetches settle (Decision #22) |
+| +0…6 | GET from the two Met image origins (`includeImages` only) | `primaryImageSmall` of the first 3 returned CC0 records, up to one redirect each | Up to 3 at once, after the record fetches settle (Decision #22) |
 
 A fixed pool of workers drains the IDs, each result written at its input position. Successes → `objects[]`. 404s, network errors, a spent call budget, a firewall block, a rate limit, and a 5xx outage → `failed[]`. If `failed` is non-empty but `objects` has results, return partial success. If nothing was fetched, throw, first match winning: `all_not_found` when every ID was a 404, `upstream_blocked` when any fetch met the firewall block, `upstream_rate_limited` when any fetch's ladder ended on HTTP 429, `retry_deadline_exceeded` when every ID ran out of the call's budget, `upstream_unavailable` when any fetch's ladder ended on HTTP 500/502/503/504, and `all_failed` otherwise.
 
@@ -807,7 +807,11 @@ The endpoint returns every object ID (502,828 on 2026-09-24). There is no practi
 
 ### 8. Serve the gallery as a UI resource
 
-`ui://met-open-explorer/app.html` bundles the gallery and its SDK so the view needs no external scripts. Only `https://images.metmuseum.org` is allowed for external resources. Keeping searches and object fetches on the host’s existing tools preserves their paging, notices and failure handling. Object lookups stay on `met_get_object` because a second URI per object would duplicate that tool. A thumbnail that redirects to another origin stays unavailable, including redirects to `images2.metmuseum.org` seen on 23205, 22631 and 436573.
+`ui://met-open-explorer/app.html` bundles the gallery and its SDK so the view needs no external scripts. The view checks each preview URL against the same two origins as the attachment service (Decision #22). The resource CSP allows both so the browser can load a redirected thumbnail. Keeping searches and object fetches on the host’s existing tools preserves their paging, notices and failure handling. Object lookups stay on `met_get_object` because a second URI per object would duplicate that tool.
+
+One full search page normally costs five Collection API requests. To reduce bursts (Decision #19), each launch keeps its 20 most recently viewed pages by offset. A cached page opens immediately, including its cursor, notices and any record errors. A new load or retry starts no sooner than one minute after the last one settled, even if it failed. The controls show the remaining wait. This leaves room for three ordinary full pages in three minutes in one view. It cannot account for other users or retries inside a tool.
+
+Retry repeats a failed ID lookup. Once the IDs are known it requests only missing records and restores the original order, since repeating a search can change the order of tied results. Cancelling or replacing the launch discards the cache and countdown.
 
 ### 9. No prompt definitions
 
@@ -905,14 +909,14 @@ The list is requested after the search, and only when the page holds IDs. Reques
 
 Rejected: an exact per-department `total` and dense pages, which needs every page of the union in relevance order — up to 20 requests per call for `q=*`, near the ~22-request burst that drew the block, and still inexact, since tied relevance reorders between requests. Disclosure alone, which leaves three quarters of a Cloisters `tapestry` page in the wrong department. A hybrid that is exact when the union fits one page, which gives one `departmentId` two meanings depending on keyword breadth. Accepted costs: short and empty pages; search-index IDs on neither list drop out of 7/17 pages (`q=*`: 9,558 combined against 9,479 listed, so at least 79), though a sampled index-only ID returns 404 from `/v1/objects/{id}` and so could not be fetched anyway; and a list up to an hour stale.
 
-### 22. Opt-in image content on `met_get_object`: 3 per call, one pinned host, `content[]` only
+### 22. Opt-in image content on `met_get_object`: 3 per call, two pinned origins, `content[]` only
 
 `met_get_object` returned image URLs only, so a vision-capable model could not look at the work it was describing without a fetch the client may not offer.
 
 **Decision.** An `includeImages` input, default `false`, attaches the `primaryImageSmall` (web-large) rendition of the first 3 CC0 records among those returned, in request order, as `ctx.content` image blocks, each after a caption text block that carries no upstream text. An optional `images[]` output gives every returned record's outcome (`attached`, `no_cc0_image`, `over_cap`, `unavailable`), so both surfaces agree on what happened.
 
 - **Cap 3, counted in images.** The rendition is pixel-bounded (five CC0 records, 2026-10-04: long edge 599–625 px, 25.5–184.9 KB, 34–247 KB as base64), so its vision cost is roughly fixed while bytes vary sevenfold; three images run about 295 KB of base64 at the sampled mean and 740 KB at the maximum, and are enough for a side-by-side comparison. A code constant, not an env var: a deploy-tunable cap would drift the tool's response shape between environments. A fetch that fails keeps its slot, so which records are tried never depends on the network.
-- **Host pin.** Image URLs are free catalog text (object `288322` carries `(not assigned)` in a URL field), so a server-side fetch of whatever the field holds would let a record steer the hosted server's requests. `MetService.fetchImage()` requests a URL only when its parsed origin is exactly `https://images.metmuseum.org`, with `redirect: 'error'`. The framework uses a manual redirect response to enforce that policy, so no redirect leaves that host. Any other URL is `unavailable` without a request. One attempt, no retry, its timeout the per-request timeout capped by the time left in the call's budget (Decision #18). A non-2xx, a non-`image/*` body, a redirect, a timeout, or a spent budget is `unavailable` and logged, never a failed call; a 403 from the image host is about one file, not Decision #19's firewall block. A caller abort still cancels the call.
+- **Host pin.** Image URLs are free catalog text. The Met redirects thumbnails such as object 23205’s from `https://images.metmuseum.org` to `https://images2.metmuseum.org`. `MetService.fetchImage()` checks the initial URL and at most one redirect before requesting either. Both must be HTTPS URLs on those exact origins without credentials. The two requests share one request timeout capped by the call deadline (Decision #18). A disallowed URL, second redirect, failed response, non-image body or timeout leaves that image `unavailable`. A 403 here affects only that image. Caller cancellation ends the call.
 - **Bytes ride `content[]` only.** They never enter `structuredContent`. A client that hands the model only `structuredContent` will not show them, which the input description says.
 
 The 3 image fetches run concurrently: the cap bounds them, they go to the image CDN rather than the firewalled API, and running them in turn would stack their latencies inside the shared budget.

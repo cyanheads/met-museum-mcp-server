@@ -24,7 +24,7 @@ const mockGetObject = vi.fn();
 /**
  * The service is stubbed at its accessor; `startCallDeadline` stays real, and so
  * does `fetchImage` — it runs on a real service over the stubbed global fetch,
- * so the host pin, redirect refusal, and status mapping are part of every image
+ * so the origin checks, redirect handling, and status mapping are part of every image
  * case here.
  */
 vi.mock('@/services/met/met-service.js', async (importOriginal) => {
@@ -2028,6 +2028,40 @@ describe('metGetObject', () => {
       );
 
     describe('attachment', () => {
+      it('keeps redirected and direct images in order beside an unavailable image', async () => {
+        const second = (id: number) => `https://images2.metmuseum.org/${id}.jpg`;
+        mockRecords([
+          cc0Record(1),
+          { ...cc0Record(2), primaryImageSmall: second(2) },
+          cc0Record(3),
+          cc0Record(4),
+        ]);
+        fetchMock.mockImplementation(async (request: unknown) => {
+          const url = String(request);
+          if (url === webLarge(1)) return Response.redirect(second(1));
+          if (url === webLarge(3)) return Response.redirect(second(3));
+          if (url === second(3)) return new Response('Forbidden', { status: 403 });
+          if (url === second(1) || url === second(2))
+            return new Response(imageBytes(url === second(1) ? 1 : 2), {
+              headers: { 'content-type': 'image/jpeg' },
+            });
+          throw new Error('Unexpected image request');
+        });
+        const called = await imagesCall([1, 2, 3, 4]);
+        expect(called.content.slice(0, 4)).toEqual(pairs(1, 2));
+        expect(called.structuredContent).toMatchObject({
+          images: [
+            { objectID: 1, status: 'attached' },
+            { objectID: 2, status: 'attached' },
+            { objectID: 3, status: 'unavailable' },
+            { objectID: 4, status: 'over_cap' },
+          ],
+        });
+        expect(contentText(called)).toContain('**1:** attached');
+        expect(contentText(called)).toContain('**3:** unavailable');
+        expect(fetchMock).toHaveBeenCalledTimes(5);
+      });
+
       it('attaches the first 3 CC0 records in request order and reports the other two over_cap', async () => {
         const ids = [437403, 467642, 286850, 100153, 36033];
         mockRecords(ids.map(cc0Record));

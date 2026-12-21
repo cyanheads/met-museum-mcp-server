@@ -69,14 +69,25 @@ export async function loadPage(
       ),
     ),
   );
+  return loadRecords(app, page, signal);
+}
+
+/** Retry only missing IDs. Repeating the search can reorder tied results. */
+export async function loadRecords(
+  app: Pick<App, 'callServerTool'>,
+  page: z.infer<typeof Page> & { objects?: Artwork[] },
+  signal: AbortSignal,
+) {
   const notices = page.notice ? [page.notice] : [];
-  if (!page.objectIDs.length) return { ...page, notices, objects: [], errors: [] };
+  const objects = page.objects ?? [];
+  const ids = page.objectIDs.filter((id) => !objects.some((work) => work.objectID === id));
+  if (!ids.length) return { ...page, notices, objects, errors: [] };
   try {
     signal.throwIfAborted();
     const batch = Records.parse(
       data(
         await app.callServerTool(
-          { name: 'met_get_object', arguments: { objectIDs: page.objectIDs } },
+          { name: 'met_get_object', arguments: { objectIDs: ids } },
           { signal },
         ),
       ),
@@ -85,7 +96,9 @@ export async function loadPage(
     return {
       ...page,
       notices,
-      objects: batch.objects,
+      objects: [...objects, ...batch.objects].sort(
+        (a, b) => page.objectIDs.indexOf(a.objectID) - page.objectIDs.indexOf(b.objectID),
+      ),
       errors: batch.failed.map((f) => `#${f.objectID} · ${f.error}`),
     };
   } catch (error) {
@@ -93,9 +106,9 @@ export async function loadPage(
     return {
       ...page,
       notices,
-      objects: [],
+      objects,
       errors: [
-        `Could not load records for ${page.objectIDs.join(', ')}. ${error instanceof Error ? error.message : String(error)}`,
+        `Could not load records for ${ids.join(', ')}. ${error instanceof Error ? error.message : String(error)}`,
       ],
     };
   }

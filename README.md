@@ -80,6 +80,7 @@ The Metropolitan Museum of Art's collection of 500,000+ works spanning 5,000 yea
 - Fetches 20 distinct IDs per call, from `met_search_collections` or `met_list_objects`; a list of up to 500 is accepted, and the IDs past the first 20 come back in `remainingIDs`. The index can list IDs the Met no longer serves, so drop an ID that 404s
 - Partial success: per-ID errors land in `failed[]`, and the call fails only when every ID does (`all_not_found`, `upstream_blocked`, `upstream_rate_limited`, `retry_deadline_exceeded`, `upstream_unavailable`, or `all_failed`)
 - Non-public-domain objects (`isPublicDomain` / `hasCC0Image`) return empty `primaryImage`, `primaryImageSmall`, and `additionalImages`. `includeImages: true` attaches the CC0 image (about 600 px) of the first 3 records that have one as image content in `content[]` only, with each record's outcome in `images[]`
+- Attachments can follow one redirect within the two Met image origins listed below. A failed image leaves the record available.
 - `measurements[].elementMeasurements` keeps numeric values. Text labels known spatial measurements in cm and `Weight` in kg. Unrecognized axes keep their values with the label “unit unknown”.
 
 ---
@@ -95,7 +96,8 @@ The Metropolitan Museum of Art's collection of 500,000+ works spanning 5,000 yea
 
 - MCP Apps hosts load this view for `met_open_explorer`. The gallery requests up to four records per page and follows `nextOffset` even on short or empty department pages.
 - Select a work to inspect it, including records without images. Sharing sends the selected record to the model without fetching it again.
-- The view loads `primaryImageSmall` only from `https://images.metmuseum.org`. A redirect to another host, including `images2.metmuseum.org`, leaves the record available with “Preview unavailable”.
+- Previous and Next reopen the 20 most recently viewed pages without calling the tools again. After a load or retry finishes, buttons that need fresh data show a one-minute countdown. On a partial page, Retry fetches only the missing records.
+- The view allows previews from `https://images.metmuseum.org` and `https://images2.metmuseum.org`. If the preview fails, you can still inspect and share the record.
 
 ## Features
 
