@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.2](changelog/0.11.x/0.11.2.md) — 2026-12-27
+
+Opt-in local Open Access SQLite mirror for search and list rows, blank form filter normalization, and catalog prose and gallery alignment fixes.
+
 ## [0.11.1](changelog/0.11.x/0.11.1.md) — 2026-12-21
 
 Redirected Met images load again, and the gallery reuses recent pages between requests.
