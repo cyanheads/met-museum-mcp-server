@@ -83,9 +83,12 @@
         gap: 10px;
       }
       #grid button {
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-start;
+        align-items: stretch;
         padding: 7px;
         text-align: left;
-        align-content: start;
       }
       figure {
         display: grid;
@@ -127,6 +130,12 @@
       }
       dd {
         margin: 0;
+      }
+      #grid button strong,
+      #grid button small,
+      #detail h2,
+      #detail dd {
+        white-space: pre-wrap;
       }
       summary {
         cursor: pointer;

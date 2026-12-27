@@ -12,11 +12,11 @@ import {
   getEnrichment,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import MarkdownIt from 'markdown-it';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { metGetObject } from '@/mcp-server/tools/definitions/met-get-object.tool.js';
-import { escapeMarkdown } from '@/utils/markdown.js';
 import { readMarkdownText } from '../helpers/read-markdown-text.js';
 
 const mockGetObject = vi.fn();
@@ -1622,10 +1622,10 @@ describe('metGetObject', () => {
     it('keeps a dimensions line break as a hard break, the next line’s heading marker escaped', () => {
       const text = renderedText();
       expect(text).toContain(
-        '**Dimensions:** Overall\\\n\\# Mount: 5 x 7 in. (12.7 x 17.8 cm)\n**Culture:** —',
+        '**Dimensions:** Overall&#13;\\\n\\# Mount: 5 x 7 in. (12.7 x 17.8 cm)\n**Culture:** —',
       );
       expect(readMarkdownText(text)).toContain(
-        'Dimensions: Overall\n# Mount: 5 x 7 in. (12.7 x 17.8 cm) Culture: —',
+        'Dimensions: Overall\r\n# Mount: 5 x 7 in. (12.7 x 17.8 cm) Culture: —',
       );
     });
 
@@ -1659,86 +1659,7 @@ describe('metGetObject', () => {
       // format() must not mutate its input — structuredContent is the same object.
       renderedText();
       expect(metacharacterRecord.title).toBe('[Group of 122 Stereograph Views]');
-      expect(renderedText()).toContain(escapeMarkdown('[Group of 122 Stereograph Views]'));
-    });
-  });
-
-  /**
-   * A hard break ends the `##` heading and splits a `|`-, `;`-, or `,`-joined
-   * line, so every field but `dimensions` still collapses its line breaks to
-   * spaces. Each value here puts a block marker after its break.
-   */
-  describe('format — every field but dimensions collapses a line break (#18, #62)', () => {
-    const multiLine = {
-      ...sampleRecord,
-      title: 'Two\r\n# lines',
-      artistRole: 'Artist\r\n+ a',
-      objectName: 'Print\r\n- proof',
-      classification: 'Prints\r\n> b',
-      medium: 'Etching\r\n# c',
-      creditLine: 'Gift\n1. d',
-      country: 'France\r- e',
-      region: 'Europe\r\n# f',
-      geography: { ...sampleRecord.geography, city: 'Paris\r\n# g', locale: 'Left\r\n> Bank' },
-      measurements: [
-        {
-          elementName: 'Sheet\r\n- h',
-          elementDescription: '',
-          elementMeasurements: { Height: 73.2, Width: 93.4 },
-        },
-      ],
-      tags: [
-        { term: 'Men\r\n> i', AAT_URL: '', Wikidata_URL: '' },
-        { term: 'Women', AAT_URL: '', Wikidata_URL: '' },
-      ],
-      constituents: [
-        {
-          constituentID: 161947,
-          role: 'Artist\r\n+ j',
-          name: 'Vincent\r\n# van Gogh',
-          constituentULAN_URL: '',
-          constituentWikidata_URL: 'https://www.wikidata.org/wiki/Q5582',
-          gender: '',
-        },
-      ],
-    };
-    const text = renderText(multiLine);
-
-    it('adds no line to the render', () => {
-      expect(text.split('\n')).toHaveLength(renderText(sampleRecord).split('\n').length);
-    });
-
-    it('keeps the title on its heading line', () => {
-      expect(lineOf(text, '## ')).toBe('## Two # lines — Object 437980');
-    });
-
-    it.each([
-      [
-        '**Artist:**',
-        '**Artist:** Vincent van Gogh (Dutch, Zundert 1853–1890 Auvers-sur-Oise) | **Artist role:** Artist + a',
-      ],
-      [
-        '**Department:**',
-        '**Department:** European Paintings | **departmentId:** 11 | **Object name:** Print - proof | **Classification:** Prints > b',
-      ],
-      ['**Medium:**', '**Medium:** Etching # c'],
-      ['**Credit:**', '**Credit:** Gift 1. d'],
-      [
-        '**Geography:**',
-        '**Geography:** France - e, Europe # f (City: Paris # g; Locale: Left > Bank)',
-      ],
-      ['**Measurements:**', '**Measurements:** Sheet - h: Height 73.2 cm, Width 93.4 cm'],
-      ['**Tags:**', '**Tags:** Men > i, Women'],
-      [
-        '**Constituents:**',
-        '**Constituents:** constituentID:161947 Vincent # van Gogh (Artist + j, [WD](https://www.wikidata.org/wiki/Q5582))',
-      ],
-    ])('keeps the %s line whole', (label, line) => {
-      expect(lineOf(text, label)).toBe(line);
-    });
-
-    it('parses as one heading and one paragraph per record', () => {
-      expect(blocksOf(text)).toEqual(['heading', 'paragraph', 'paragraph']);
+      expect(renderedText()).toContain(escapeMarkdownInline('[Group of 122 Stereograph Views]'));
     });
   });
 
@@ -1759,12 +1680,12 @@ describe('metGetObject', () => {
       [
         "285835's two lines",
         twoLines,
-        '**Dimensions:** Image: 7 5/16 × 9 1/4 in. (18.6 × 23.5 cm)\\\nMount: 10 5/8 × 13 5/8 in. (27 × 34.6 cm)',
+        '**Dimensions:** Image: 7 5/16 × 9 1/4 in. (18.6 × 23.5 cm)&#13;\\\nMount: 10 5/8 × 13 5/8 in. (27 × 34.6 cm)',
       ],
       [
         "742412's three lines",
         threeLines,
-        '**Dimensions:** Sheet: 10 11/16 × 7 5/16 in. (27.2 × 18.6 cm)\\\nPlate: 8 1/4 × 6 9/16 in. (21 × 16.6 cm)\\\nImage: 6 9/16 × 5 7/16 in. (16.7 × 13.8 cm)',
+        '**Dimensions:** Sheet: 10 11/16 × 7 5/16 in. (27.2 × 18.6 cm)&#13;\\\nPlate: 8 1/4 × 6 9/16 in. (21 × 16.6 cm)&#13;\\\nImage: 6 9/16 × 5 7/16 in. (16.7 × 13.8 cm)',
       ],
       ['a single line', '28 7/8 × 36 3/4 in.', '**Dimensions:** 28 7/8 × 36 3/4 in.'],
       ['an empty value', '', '**Dimensions:** —'],
@@ -1782,7 +1703,7 @@ describe('metGetObject', () => {
     ])('reads %s back with its line breaks, inside the record paragraph', (_label, dimensions) => {
       const text = renderDimensions(dimensions);
       expect(readMarkdownText(text)).toContain(
-        `Medium: Oil on canvas Dimensions: ${dimensions.replace(/\r\n?/g, '\n')} Culture: —`,
+        `Medium: Oil on canvas Dimensions: ${dimensions} Culture: —`,
       );
       expect(blocksOf(text)).toEqual(['heading', 'paragraph', 'paragraph']);
     });
@@ -1806,7 +1727,7 @@ describe('metGetObject', () => {
       const text = renderDimensions(dimensions);
       expect(blocksOf(text)).toEqual(['heading', 'paragraph', 'paragraph']);
       expect(readMarkdownText(text)).toContain(
-        `Dimensions: Overall: 5 in.\n${line}\nMount: 7 in. Culture: —`,
+        `Dimensions: Overall: 5 in.\r\n${line}\r\nMount: 7 in. Culture: —`,
       );
     });
 
@@ -1815,6 +1736,307 @@ describe('metGetObject', () => {
       const { result } = await run([record]);
       renderText(...result.objects);
       expect(result.objects[0]?.dimensions).toBe(twoLines);
+    });
+  });
+
+  describe('format — multi-line catalog fields keep their line breaks (#73)', () => {
+    /**
+     * Characterization: single-line records keep the exact heading and `|`-joined
+     * row layout untouched.
+     */
+    it('keeps single-line headings and joined rows byte-identical', () => {
+      const text = renderText(sampleRecord);
+      expect(lineOf(text, '## ')).toBe('## Wheat Field with Cypresses — Object 437980');
+      expect(lineOf(text, '**Artist:**')).toBe(
+        '**Artist:** Vincent van Gogh (Dutch, Zundert 1853–1890 Auvers-sur-Oise) | **Artist role:** Artist',
+      );
+      expect(lineOf(text, '**Department:**')).toBe(
+        '**Department:** European Paintings | **departmentId:** 11 | **Object name:** Painting | **Classification:** Paintings',
+      );
+      expect(lineOf(text, '**Accession:**')).toBe(
+        '**Accession:** 93.21 | **Accession year:** 1993',
+      );
+    });
+
+    it.each([
+      [
+        '453253 medium',
+        { objectID: 453253, medium: 'Hilt: Nephrite\r\nBlade: Watered steel' },
+        '**Medium:** Hilt: Nephrite&#13;\\\nBlade: Watered steel',
+        'Medium: Hilt: Nephrite\r\nBlade: Watered steel',
+      ],
+      [
+        '17543 medium',
+        {
+          objectID: 17543,
+          medium:
+            'Front: Silk velvet, and silk appliquéd and embroidered with silk and wool\r\nBack: Silk damask',
+        },
+        '**Medium:** Front: Silk velvet, and silk appliquéd and embroidered with silk and wool&#13;\\\nBack: Silk damask',
+        'Medium: Front: Silk velvet, and silk appliquéd and embroidered with silk and wool\r\nBack: Silk damask',
+      ],
+      [
+        '337069 portfolio',
+        { objectID: 337069, portfolio: 'Plate 8 and page 54 from Jazz;\r\nParis, Tèriade, 1947' },
+        '**Portfolio:** Plate 8 and page 54 from Jazz;&#13;\\\nParis, Tèriade, 1947',
+        'Portfolio: Plate 8 and page 54 from Jazz;\r\nParis, Tèriade, 1947',
+      ],
+      [
+        '2020 creditLine',
+        {
+          objectID: 2020,
+          creditLine:
+            'Purchase, Emily Crane Chadbourne Bequest,\r\nGifts of Mrs. J. Amory Haskell and Mrs. Russell\r\nSage, by exchange, and The Sylmaris Collection,\r\nGift of George Coe Graves, by exchange, 1972',
+        },
+        '**Credit:** Purchase, Emily Crane Chadbourne Bequest,&#13;\\\nGifts of Mrs. J. Amory Haskell and Mrs. Russell&#13;\\\nSage, by exchange, and The Sylmaris Collection,&#13;\\\nGift of George Coe Graves, by exchange, 1972',
+        'Credit: Purchase, Emily Crane Chadbourne Bequest,\r\nGifts of Mrs. J. Amory Haskell and Mrs. Russell\r\nSage, by exchange, and The Sylmaris Collection,\r\nGift of George Coe Graves, by exchange, 1972',
+      ],
+      [
+        '651079 rightsAndReproduction',
+        {
+          objectID: 651079,
+          rightsAndReproduction: '© Mark Bradford\r\nCourtesy the artist and Hauser & Wirth',
+        },
+        '**Rights:** © Mark Bradford&#13;\\\nCourtesy the artist and Hauser & Wirth',
+        'Rights: © Mark Bradford\r\nCourtesy the artist and Hauser & Wirth',
+      ],
+    ])(
+      'preserves real Met catalog line breaks for %s in content[] and CommonMark read-back',
+      (_label, fields, expectedMarkdown, expectedReadBack) => {
+        const text = renderText({ ...sampleRecord, ...fields });
+        expect(text).toContain(expectedMarkdown);
+        expect(readMarkdownText(text)).toContain(expectedReadBack);
+        expect(blocksOf(text)).toEqual(['heading', 'paragraph', 'paragraph']);
+      },
+    );
+
+    it.each([
+      [
+        'CRLF with heading marker',
+        'First line\r\n# Second line',
+        'First line&#13;\\\n\\# Second line',
+      ],
+      ['bare LF', 'First line\nSecond line', 'First line\\\nSecond line'],
+      ['bare CR', 'First line\rSecond line', 'First line&#13;Second line'],
+      ['leading and trailing CRLF', '\r\nTitle\r\n', '&#13;\\\nTitle&#13;&#10;'],
+      ['consecutive breaks', 'Part 1\r\n\r\nPart 2', 'Part 1&#13;\\\n&#13;\\\nPart 2'],
+      ['trailing spaces before break', 'Line 1  \r\nLine 2  ', 'Line 1  &#13;\\\nLine 2 &#32;'],
+      ['newline-only title', '\r\n', '&#13;&#10;'],
+    ])(
+      'promotes a multiline title (%s) under ## Object <id> with its own **Title:** line',
+      (_label, title, rendered) => {
+        const text = renderText({ ...sampleRecord, title });
+        expect(text).toContain(`## Object 437980\n**Title:** ${rendered}\n**isPublicDomain:**`);
+        expect(readMarkdownText(text)).toContain(`Object 437980\nTitle: ${title} isPublicDomain:`);
+        expect(blocksOf(text)).toEqual(['heading', 'paragraph', 'paragraph']);
+      },
+    );
+
+    it('promotes the Artist row when attribution, bio, or role is multiline, preserving edge line breaks in attribution parts', () => {
+      const withMultilineAttribution = renderText({
+        ...sampleRecord,
+        artistPrefix: '  Attributed to\r\n  ',
+        artistDisplayName: 'Vincent\r\n# van Gogh',
+        artistSuffix: '  \r\n, Paris  ',
+        artistDisplayBio: 'Dutch, 1853–1890',
+        artistRole: 'Artist',
+      });
+      expect(withMultilineAttribution).toContain(
+        '**Artist:** Attributed to&#13;\\\n&#32;Vincent&#13;\\\n\\# van Gogh &#13;\\\n, Paris\n**Artist bio:** Dutch, 1853–1890\n**Artist role:** Artist\n**Nationality:**',
+      );
+      expect(readMarkdownText(withMultilineAttribution)).toContain(
+        'Artist: Attributed to\r\n Vincent\r\n# van Gogh \r\n, Paris Artist bio: Dutch, 1853–1890 Artist role: Artist Nationality:',
+      );
+      expect(blocksOf(withMultilineAttribution)).toEqual(['heading', 'paragraph', 'paragraph']);
+
+      const withMultilineBio = renderText({
+        ...sampleRecord,
+        artistDisplayBio: 'Dutch\r\n> 1853–1890',
+      });
+      expect(withMultilineBio).toContain(
+        '**Artist:** Vincent van Gogh\n**Artist bio:** Dutch&#13;\\\n\\> 1853–1890\n**Artist role:** Artist\n**Nationality:**',
+      );
+      expect(readMarkdownText(withMultilineBio)).toContain(
+        'Artist: Vincent van Gogh Artist bio: Dutch\r\n> 1853–1890 Artist role: Artist',
+      );
+
+      const withMultilineRoleNoBio = renderText({
+        ...sampleRecord,
+        artistDisplayBio: '',
+        artistRole: 'Artist\r\n- Maker',
+      });
+      expect(withMultilineRoleNoBio).toContain(
+        '**Artist:** Vincent van Gogh\n**Artist role:** Artist&#13;\\\n\\- Maker\n**Nationality:**',
+      );
+      expect(withMultilineRoleNoBio).not.toContain('**Artist bio:**');
+    });
+
+    it('promotes the Department row when department, objectName, or classification is multiline', () => {
+      // Real Met object 3580 objectName shape + trailing CRLF 3658 shape.
+      const text = renderText({
+        ...sampleRecord,
+        objectName: 'Exterior Doorway from One West Broad Street,\r\nSavannah, Georgia',
+      });
+      expect(text).toContain(
+        '**Department:** European Paintings\n**departmentId:** 11\n**Object name:** Exterior Doorway from One West Broad Street,&#13;\\\nSavannah, Georgia\n**Classification:** Paintings\n**Date:**',
+      );
+      expect(readMarkdownText(text)).toContain(
+        'Department: European Paintings departmentId: 11 Object name: Exterior Doorway from One West Broad Street,\r\nSavannah, Georgia Classification: Paintings',
+      );
+      expect(blocksOf(text)).toEqual(['heading', 'paragraph', 'paragraph']);
+
+      const trailingCrLf = renderText({ ...sampleRecord, objectName: 'Fire Tongs\r\n' });
+      expect(trailingCrLf).toContain(
+        '**Department:** European Paintings\n**departmentId:** 11\n**Object name:** Fire Tongs&#13;&#10;\n**Classification:** Paintings\n**Date:**',
+      );
+      expect(readMarkdownText(trailingCrLf)).toContain(
+        'Object name: Fire Tongs\r\n Classification: Paintings',
+      );
+
+      const multilineDeptAndClass = renderText({
+        ...sampleRecord,
+        department: 'Drawings\r\nand Prints',
+        classification: 'Prints\r\n> Proof',
+      });
+      expect(multilineDeptAndClass).toContain(
+        '**Department:** Drawings&#13;\\\nand Prints\n**departmentId:** 11\n**Object name:** Painting\n**Classification:** Prints&#13;\\\n\\> Proof\n**Date:**',
+      );
+      expect(readMarkdownText(multilineDeptAndClass)).toContain(
+        'Department: Drawings\r\nand Prints departmentId: 11 Object name: Painting Classification: Prints\r\n> Proof',
+      );
+    });
+
+    it('promotes the Accession row when accessionNumber or accessionYear is multiline', () => {
+      const text = renderText({
+        ...sampleRecord,
+        accessionNumber: '1985.58a\r\n1985.58b',
+        accessionYear: '1985',
+      });
+      expect(text).toContain(
+        '**Accession:** 1985.58a&#13;\\\n1985.58b\n**Accession year:** 1985\n**Credit:**',
+      );
+      expect(readMarkdownText(text)).toContain(
+        'Accession: 1985.58a\r\n1985.58b Accession year: 1985',
+      );
+      expect(blocksOf(text)).toEqual(['heading', 'paragraph', 'paragraph']);
+
+      const multilineYear = renderText({
+        ...sampleRecord,
+        accessionNumber: '1985.58',
+        accessionYear: '1985\r\n1986',
+      });
+      expect(multilineYear).toContain(
+        '**Accession:** 1985.58\n**Accession year:** 1985&#13;\\\n1986\n**Credit:**',
+      );
+      expect(readMarkdownText(multilineYear)).toContain(
+        'Accession: 1985.58 Accession year: 1985\r\n1986',
+      );
+    });
+
+    it('keeps raw multiline values intact on structuredContent while formatting content[]', async () => {
+      const dagger = {
+        ...sampleRecord,
+        objectID: 453253,
+        medium: 'Hilt: Nephrite\r\nBlade: Watered steel',
+      };
+      const { result } = await run([dagger]);
+      const text = renderText(...result.objects);
+      expect(result.objects[0]?.medium).toBe('Hilt: Nephrite\r\nBlade: Watered steel');
+      expect(text).toContain('**Medium:** Hilt: Nephrite&#13;\\\nBlade: Watered steel');
+    });
+
+    it('preserves line breaks across date, portfolio edge cases, geography, measurements, tags, and constituents without breaking block structure', () => {
+      const record = {
+        ...sampleRecord,
+        artistNationality: 'Dutch\r\n# French',
+        artistBeginDate: '1853\r\n- born',
+        artistEndDate: '1890\r\n> died',
+        objectDate: 'late 19th \r\ncentury reprint of original edition of 1836',
+        culture: 'South Indian\r\n',
+        period: 'Edo period (1615–1868)\r\n',
+        dynasty: 'Dynasty\r\n1. First',
+        reign: 'Reign\r\n---',
+        portfolio: '\r\nEdition of ca. 35',
+        country: 'France\r- e',
+        region: 'Europe\r\n# f',
+        geography: { ...sampleRecord.geography, city: 'Paris\r\n# g', locale: 'Left\r\n> Bank' },
+        measurements: [
+          {
+            elementName: 'Sheet\r\n- h',
+            elementDescription: 'Note\r\n===',
+            elementMeasurements: { 'Height\r\n# axis': 73.2 },
+          },
+        ],
+        tags: [
+          { term: 'Men\r\n> i', AAT_URL: '', Wikidata_URL: '' },
+          { term: 'Women', AAT_URL: '', Wikidata_URL: '' },
+        ],
+        constituents: [
+          {
+            constituentID: 161947,
+            role: 'Artist\r\n+ j',
+            name: 'Vincent\r\n# van Gogh',
+            constituentULAN_URL: '',
+            constituentWikidata_URL: 'https://www.wikidata.org/wiki/Q5582',
+            gender: 'Male\r\n- k',
+          },
+        ],
+      };
+      const text = renderText(record);
+      const read = readMarkdownText(text);
+
+      expect(blocksOf(text)).toEqual(['heading', 'paragraph', 'paragraph']);
+      expect(read).toContain('Nationality: Dutch\r\n# French');
+      expect(read).toContain('Artist dates: 1853\r\n- born–1890\r\n> died');
+      expect(read).toContain(
+        'Date: late 19th \r\ncentury reprint of original edition of 1836 (1889–1889)',
+      );
+      expect(read).toContain('Culture: South Indian\r\n Period: Edo period (1615–1868)\r\n');
+      expect(read).toContain('Dynasty: Dynasty\r\n1. First Reign: Reign\r\n---');
+      expect(read).toContain('Portfolio: \r\nEdition of ca. 35');
+      expect(read).toContain(
+        'Geography: France\r- e, Europe\r\n# f (City: Paris\r\n# g; Locale: Left\r\n> Bank)',
+      );
+      expect(read).toContain(
+        'Measurements: Sheet\r\n- h (Note\r\n===): Height\r\n# axis 73.2 (unit unknown)',
+      );
+      expect(read).toContain('Tags: Men\r\n> i, Women');
+      expect(read).toContain(
+        'Constituents: constituentID:161947 Vincent\r\n# van Gogh (Artist\r\n+ j, Male\r\n- k, WD)',
+      );
+
+      // Newline-only portfolio (real Met object 333866) stays non-empty rather than collapsing to '—'.
+      const blankPortfolio = renderText({ ...sampleRecord, portfolio: '\r\n\r\n' });
+      expect(blankPortfolio).toContain('**Portfolio:** &#13;\\\n&#13;&#10;\n**Geography:**');
+      expect(readMarkdownText(blankPortfolio)).toContain('Portfolio: \r\n\r\n Geography:');
+    });
+
+    it('falls back to escapeMarkdownInline when a URL-shaped field contains a line break', () => {
+      const multilineUrl = 'https://example.com/a\r\n# inject';
+      const text = renderText({
+        ...sampleRecord,
+        objectURL: multilineUrl,
+        additionalImages: [multilineUrl],
+        tags: [{ term: 'Bulls', AAT_URL: multilineUrl, Wikidata_URL: '' }],
+        constituents: [
+          {
+            constituentID: 1,
+            role: 'Artist',
+            name: 'Test',
+            constituentULAN_URL: multilineUrl,
+            constituentWikidata_URL: '',
+            gender: '',
+          },
+        ],
+      });
+
+      expect(blocksOf(text)).toEqual(['heading', 'paragraph', 'paragraph']);
+      expect(text).toContain('**URL:** https://example.com/a&#13;\\\n\\# inject');
+      expect(text).toContain('**Additional images (1):** https://example.com/a&#13;\\\n\\# inject');
+      expect(text).toContain('AAT: https://example.com/a&#13;\\\n\\# inject');
+      expect(text).toContain('ULAN: https://example.com/a&#13;\\\n\\# inject');
+      expect(text).not.toContain(`[AAT](${multilineUrl})`);
+      expect(text).not.toContain(`[ULAN](${multilineUrl})`);
     });
   });
 

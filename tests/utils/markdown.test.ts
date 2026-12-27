@@ -1,19 +1,23 @@
 /**
  * @fileoverview Tests for the `content[]` render-boundary helpers — the
- * read-back of the one-line escaper every field but `dimensions` renders
- * through, its edge whitespace and entity-shaped `&`, the characters it leaves
- * alone, the newline collapse, the link-destination predicate — and for the
- * read-back and CPU bound of the framework's line-keeping escaper, which
- * renders caller text of any length.
+ * link-destination predicate (`isHttpUrl`) and the read-back, line-break
+ * preservation, and CPU bound of the framework's `escapeMarkdownInline`, which
+ * renders upstream catalog text and caller text of any length.
  * @module tests/utils/markdown.test
  */
 
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { describe, expect, it } from 'vitest';
-import { escapeMarkdown, isHttpUrl } from '@/utils/markdown.js';
+import { isHttpUrl } from '@/utils/markdown.js';
 import { readMarkdownText } from '../helpers/read-markdown-text.js';
 
-describe('escapeMarkdown', () => {
+/**
+ * The framework escaper that every upstream prose field in `met_get_object` and
+ * `met_list_departments`, plus `met_search_collections`' notice trailer, renders
+ * through. The notice quotes `q`, which has no length bound, so read-back and
+ * linear running time are this server's guarantees too.
+ */
+describe('escapeMarkdownInline', () => {
   describe('read-back', () => {
     it.each([
       ['every inline metacharacter', '\\ ` * _ [ ] < > & ! | ~ # - + .'],
@@ -25,7 +29,7 @@ describe('escapeMarkdown', () => {
       ['entity references', 'Gift &amp; bequest &copy; &#38; &#x26;'],
       ['leading and trailing spaces', '  lead and trail  '],
     ])('reads %s back exactly', (_label, input) => {
-      expect(readMarkdownText(`**Field:** ${escapeMarkdown(input)}`)).toBe(`Field: ${input}`);
+      expect(readMarkdownText(`**Field:** ${escapeMarkdownInline(input)}`)).toBe(`Field: ${input}`);
     });
 
     it.each([
@@ -34,26 +38,23 @@ describe('escapeMarkdown', () => {
       ['an already-backslashed asterisk, each character once', '\\*', '\\\\\\*'],
       ['an already-backslashed bracket, each character once', '\\[', '\\\\\\['],
     ])('escapes %s', (_label, input, expected) => {
-      expect(escapeMarkdown(input)).toBe(expected);
+      expect(escapeMarkdownInline(input)).toBe(expected);
     });
   });
 
   describe('edge whitespace and entity-shaped ampersands', () => {
-    it('writes edge spaces as references, so a trailing run never ends the line in a hard break', () => {
-      /**
-       * `Oil on canvas\r\n\r\n` collapses to two trailing spaces. Written raw, a
-       * CommonMark reader drops them and reads a hard break, which starts the
-       * next field on a new line where every other field boundary is a soft break.
-       */
-      const medium = escapeMarkdown('Oil on canvas\r\n\r\n');
-      expect(medium).toBe('Oil on canvas&#32;&#32;');
+    it('writes trailing spaces as references so they never turn into an unintended hard break', () => {
+      const medium = escapeMarkdownInline('Oil on canvas  ');
+      expect(medium).toBe('Oil on canvas &#32;');
       expect(readMarkdownText(`**Medium:** ${medium}\n**Dimensions:** D`)).toBe(
         'Medium: Oil on canvas   Dimensions: D',
       );
     });
 
     it('escapes an entity-shaped ampersand, so the reference reads back as typed', () => {
-      expect(escapeMarkdown('Gift &amp; bequest &copy;')).toBe('Gift \\&amp; bequest \\&copy;');
+      expect(escapeMarkdownInline('Gift &amp; bequest &copy;')).toBe(
+        'Gift \\&amp; bequest \\&copy;',
+      );
     });
   });
 
@@ -68,49 +69,41 @@ describe('escapeMarkdown', () => {
       ['bang', '!important'],
       ['em dash and slashes', '28 7/8 × 36 3/4 in. — framed'],
     ])('leaves %s verbatim', (_label, input) => {
-      expect(escapeMarkdown(input)).toBe(input);
+      expect(escapeMarkdownInline(input)).toBe(input);
     });
   });
 
-  describe('newline collapse', () => {
+  describe('line-break preservation', () => {
     it.each([
-      ['LF', 'H. 51 in.\nDiam. 13 in.'],
-      ['CRLF', 'H. 51 in.\r\nDiam. 13 in.'],
-      ['CR', 'H. 51 in.\rDiam. 13 in.'],
-    ])('collapses %s to a single space', (_label, input) => {
-      expect(escapeMarkdown(input)).toBe('H. 51 in. Diam. 13 in.');
+      ['LF', 'H. 51 in.\nDiam. 13 in.', 'H. 51 in.\\\nDiam. 13 in.'],
+      ['CRLF', 'H. 51 in.\r\nDiam. 13 in.', 'H. 51 in.&#13;\\\nDiam. 13 in.'],
+      ['CR', 'H. 51 in.\rDiam. 13 in.', 'H. 51 in.&#13;Diam. 13 in.'],
+      ['trailing CRLF', 'Oil on canvas\r\n', 'Oil on canvas&#13;&#10;'],
+      ['trailing LF', 'Oil on canvas\n', 'Oil on canvas&#10;'],
+    ])('preserves %s and reads back verbatim', (_label, input, expected) => {
+      const escaped = escapeMarkdownInline(input);
+      expect(escaped).toBe(expected);
+      expect(readMarkdownText(`**Field:** ${escaped}`)).toBe(`Field: ${input}`);
     });
 
-    it('leaves no character at a line-leading position, so block constructs cannot form', () => {
-      const escaped = escapeMarkdown('Overall\r\n# Detail\r\n- Mount');
-      expect(escaped).not.toContain('\n');
-      expect(escaped).not.toContain('\r');
-      expect(escaped).toBe('Overall # Detail - Mount');
-    });
-
-    it('collapses a newline that sits between metacharacters without disturbing the escape', () => {
-      expect(escapeMarkdown('a*\nb_')).toBe('a\\* b\\_');
+    it('escapes line-leading block markers after a break while keeping the break', () => {
+      const input = 'Overall\r\n# Detail\r\n- Mount';
+      const escaped = escapeMarkdownInline(input);
+      expect(escaped).toBe('Overall&#13;\\\n\\# Detail&#13;\\\n\\- Mount');
+      expect(readMarkdownText(`**Field:** ${escaped}`)).toBe(`Field: ${input}`);
     });
   });
 
   it('returns an empty string unchanged, so falsy placeholders still apply', () => {
-    expect(escapeMarkdown('')).toBe('');
+    expect(escapeMarkdownInline('')).toBe('');
   });
 
   it('leaves the linter format-parity sentinel shape inert', () => {
     // The sentinel is alphanumeric by construction (core >= 0.11.4); escaping
     // must not alter it or every format-parity check would read as unrendered.
-    expect(escapeMarkdown('MCPPARITYobjectsQQtitle')).toBe('MCPPARITYobjectsQQtitle');
+    expect(escapeMarkdownInline('MCPPARITYobjectsQQtitle')).toBe('MCPPARITYobjectsQQtitle');
   });
-});
 
-/**
- * The framework escaper that `met_search_collections`' notice trailer and
- * `met_get_object`'s `dimensions` render through. The notice quotes `q`, which
- * has no length bound, so the read-back and the linear running time are this
- * server's guarantees too.
- */
-describe('escapeMarkdownInline', () => {
   it('reads back every string of a seeded sweep over the escape triggers as written', () => {
     // Every character an escape rule tests, the whitespace kinds, and entity-shaped fragments.
     const alphabet = [
@@ -134,8 +127,8 @@ describe('escapeMarkdownInline', () => {
     for (let k = 0; k < 3_000; k++) {
       let text = '';
       for (let length = 1 + next(16); length > 0; length--) text += alphabet[next(alphabet.length)];
-      // A CommonMark parse reads CR and CRLF as LF.
-      if (readMarkdownText(escapeMarkdownInline(text)) !== text.replace(/\r\n?/g, '\n')) {
+      // From mcp-ts-core 0.13.28 (#930), CR and CRLF round-trip verbatim via &#13;.
+      if (readMarkdownText(escapeMarkdownInline(text)) !== text) {
         mismatches.push(text);
       }
     }
@@ -237,10 +230,31 @@ describe('isHttpUrl', () => {
     expect(isHttpUrl('[Met](https://evil.example)')).toBe(false);
   });
 
+  it.each([
+    ['LF', 'https://example.com/a\nb'],
+    ['CR', 'https://example.com/a\rb'],
+    ['CRLF with a heading marker', 'https://example.com/a\r\n# inject'],
+    ['trailing CRLF', 'https://example.com/a\r\n'],
+  ])(
+    'rejects a URL carrying %s so line breaks cannot reach a link destination (#73)',
+    (_label, input) => {
+      // WHATWG URL.parse strips ASCII CR/LF before validating, so an unguarded
+      // check would pass a multi-line string straight into content[].
+      expect(isHttpUrl(input)).toBe(false);
+    },
+  );
+
   it('sends everything it rejects through the prose escaper intact', () => {
     // The two halves compose: whatever is not a destination is escaped text.
     const value = 'a) [go](https://evil.example';
     expect(isHttpUrl(value)).toBe(false);
-    expect(escapeMarkdown(value)).toBe('a) \\[go\\](https://evil.example');
+    expect(escapeMarkdownInline(value)).toBe('a) \\[go\\](https://evil.example');
+
+    const multilineUrl = 'https://example.com/a\r\n# inject';
+    expect(isHttpUrl(multilineUrl)).toBe(false);
+    expect(escapeMarkdownInline(multilineUrl)).toBe('https://example.com/a&#13;\\\n\\# inject');
+    expect(readMarkdownText(`**URL:** ${escapeMarkdownInline(multilineUrl)}`)).toBe(
+      `URL: ${multilineUrl}`,
+    );
   });
 });

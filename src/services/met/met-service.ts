@@ -15,6 +15,7 @@ import {
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import {
   arrayBufferToBase64,
+  BoundedCache,
   type FetchWithTimeoutOptions,
   fetchWithTimeout,
   type RetryAttempt,
@@ -22,7 +23,7 @@ import {
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import { decodeHtmlEntities } from '@/utils/html-entities.js';
+import { decodeHtmlEntities, stripItalicTags } from '@/utils/html-entities.js';
 import { metImageUrl } from './image-url.js';
 import type {
   RawDepartmentsResponse,
@@ -54,18 +55,14 @@ export const PAGE_MAX_IDS = 500;
 const OUTAGE_STATUSES = new Set([500, 502, 503, 504]);
 
 /**
- * The whole seconds a `Retry-After` value asks for, read as `withRetry` reads
- * it (RFC 9110 §10.2.3): delta-seconds, or an HTTP-date as the wait from now,
- * clamped at 0. `undefined` for any other value — absent, or one neither form
- * parses — which leaves the wait unnamed.
+ * The whole seconds `error.data.retryAfter` asks for. From mcp-ts-core 0.13.28,
+ * `fetchWithTimeout` and `httpErrorFromResponse` parse `Retry-After` (delta-seconds
+ * or HTTP-date) into non-negative whole seconds (`number`) and omit the field
+ * when absent or unparseable.
  */
 function retryAfterSeconds(retryAfter: unknown): number | undefined {
-  if (typeof retryAfter !== 'string') return;
-  const value = retryAfter.trim();
-  if (/^\d+$/.test(value)) return Number(value);
-  const dateMs = Date.parse(value);
-  if (Number.isNaN(dateMs)) return;
-  return Math.max(0, Math.ceil((dateMs - Date.now()) / 1000));
+  if (typeof retryAfter !== 'number' || !Number.isFinite(retryAfter) || retryAfter < 0) return;
+  return Math.trunc(retryAfter);
 }
 
 /**
@@ -513,34 +510,22 @@ function resolveArtistEndDate(artistEndDate: string): string {
   return isFutureYear ? '' : artistEndDate;
 }
 
-/** The exact `<i>` and `</i>` tokens, in either case — no attributes, no whitespace. */
-const ITALIC_TAG = /<\/?i>/gi;
-
-/**
- * Remove the raw `<i>`/`</i>` tokens the Met uses to mark foreign terms in
- * free-text fields (object `21814`: `Sword guard (<i>Tsuba</i>) …`).
- *
- * Presentation cleanup, not sanitization: both surfaces are plain text and
- * Markdown, never HTML, so the tags could only show as literal characters. Any
- * other `<` text stays literal and is escaped at the `content[]` render
- * boundary, and a value with no token comes back unchanged.
- */
-function stripItalicTags(value: string): string {
-  return value.replace(ITALIC_TAG, '');
-}
-
 export class MetService {
   /** The collection root; each endpoint appends its own API version. */
   private readonly collectionRoot: string;
   private readonly timeoutMs: number;
   private validDepartmentIdsCache?: { ids: Set<number>; expiresAt: number };
   /**
-   * Sorted `/v1/objects` ID lists by filter set, in least- to most-recently-used
-   * order: a hit is re-inserted at the end, so eviction takes from the front.
+   * Sorted `/v1/objects` ID lists by filter set, LRU-evicted within
+   * `OBJECT_IDS_CACHE_MAX_BYTES` and expired after `OBJECT_IDS_CACHE_TTL_MS`.
+   * Reported under `mcp.cache.entries` / `mcp.cache.memory` as `met_object_ids`.
    */
-  private readonly objectIdCache = new Map<string, { ids: Int32Array; expiresAt: number }>();
-  /** Sum of `byteLength` over `objectIdCache`, held at or under `OBJECT_IDS_CACHE_MAX_BYTES`. */
-  private objectIdCacheBytes = 0;
+  private readonly objectIdCache = new BoundedCache<Int32Array>({
+    name: 'met_object_ids',
+    maxBytes: OBJECT_IDS_CACHE_MAX_BYTES,
+    ttlMs: OBJECT_IDS_CACHE_TTL_MS,
+    sizeOf: (ids) => ids.byteLength,
+  });
   /** The load in flight per filter set, shared by every caller that asks for it meanwhile. */
   private readonly objectIdLoads = new Map<string, Promise<Int32Array>>();
   /** When each filter set's latest load failed, cleared by its next successful load. */
@@ -676,14 +661,7 @@ export class MetService {
   ): Promise<Int32Array> {
     const key = objectListKey(filters);
     const cached = this.objectIdCache.get(key);
-    if (cached) {
-      this.objectIdCache.delete(key);
-      if (cached.expiresAt > Date.now()) {
-        this.objectIdCache.set(key, cached);
-        return cached.ids;
-      }
-      this.objectIdCacheBytes -= cached.ids.byteLength;
-    }
+    if (cached !== undefined) return cached;
     let load = this.objectIdLoads.get(key);
     if (!load) {
       deadline.signal.throwIfAborted();
@@ -691,7 +669,7 @@ export class MetService {
         .then(
           (ids) => {
             this.objectIdLoadFailedAt.delete(key);
-            this.cacheObjectIds(key, ids);
+            this.objectIdCache.set(key, ids);
             return ids;
           },
           (error: unknown) => {
@@ -721,22 +699,6 @@ export class MetService {
       const raw = (await response.json()) as RawObjectsResponse;
       return Int32Array.from(raw.objectIDs ?? []).sort();
     });
-  }
-
-  /**
-   * Retain a loaded list, first evicting least-recently-used lists until the
-   * retained total fits `OBJECT_IDS_CACHE_MAX_BYTES`. A list larger than the
-   * whole bound reaches its callers but is not retained.
-   */
-  private cacheObjectIds(key: string, ids: Int32Array): void {
-    if (ids.byteLength > OBJECT_IDS_CACHE_MAX_BYTES) return;
-    for (const [lruKey, entry] of this.objectIdCache) {
-      if (this.objectIdCacheBytes + ids.byteLength <= OBJECT_IDS_CACHE_MAX_BYTES) break;
-      this.objectIdCache.delete(lruKey);
-      this.objectIdCacheBytes -= entry.ids.byteLength;
-    }
-    this.objectIdCache.set(key, { ids, expiresAt: Date.now() + OBJECT_IDS_CACHE_TTL_MS });
-    this.objectIdCacheBytes += ids.byteLength;
   }
 
   /**
@@ -888,9 +850,9 @@ export class MetService {
    * an HTTP 429 — a `Retry-After` too long for the backoff cap or for what is
    * left of the call's budget included — is the Met throttling this server's
    * address, and is rethrown as `upstream_rate_limited` (`RateLimited`), its
-   * message naming the wait the `Retry-After` asked for when it parses. Either
-   * way, `data` is the reason, the status, and the upstream's raw `Retry-After`
-   * value when it sent one; the exhausted error, error page included, rides
+   * message naming the wait `Retry-After` asked for when it parses. Either way,
+   * `data` carries the reason, the status, and `retryAfter` in whole seconds
+   * when `Retry-After` parsed; the exhausted error, error page included, rides
    * only as the `cause`, which reaches the log and never the caller. The ladder
    * itself is unchanged: a 504 or a 429 is still retried, a `Retry-After` that
    * fits is still waited out, and a deadline that cuts a ladder short still
@@ -1025,14 +987,22 @@ export class MetService {
   }
 
   /**
-   * Every free-text field passes through `stripItalicTags`; URL-shaped fields,
-   * identifiers, the artist date bounds, `accessionYear`, and `metadataDate` do
-   * not. `departmentId` is looked up from the cleaned `department`, and is null
-   * for a name the map does not hold — an empty one included — never a guess.
+   * Every free-text field passes through `stripItalicTags` then
+   * `decodeHtmlEntities` (raw `<i>`/`<em>` removed first, then one entity
+   * pass so `&lt;i&gt;` / `&lt;em&gt;` stay literal); `constituents[].name`
+   * reverses that order because it arrives entity-encoded as a whole.
+   * URL-shaped fields, identifiers, the artist date bounds, `accessionYear`,
+   * and `metadataDate` pass through untouched. `departmentId` is looked up
+   * from the cleaned `department`, and is null for a name the map does not
+   * hold — an empty one included — never a guess.
    */
   private normalizeObject(raw: RawObjectRecord): ObjectRecord {
-    /** A free-text field that may be absent: `''` when it is, cleaned when it is not. */
-    const text = (value: string | null | undefined) => stripItalicTags(value ?? '');
+    /**
+     * A free-text field that may be absent: `''` when it is, raw `<i>`/`<em>`
+     * stripped then character references decoded once when it is not.
+     */
+    const text = (value: string | null | undefined) =>
+      decodeHtmlEntities(stripItalicTags(value ?? ''));
     const department = text(raw.department);
     return {
       objectID: raw.objectID,
@@ -1057,15 +1027,19 @@ export class MetService {
       artistNationality: text(raw.artistNationality),
       artistBeginDate: raw.artistBeginDate ?? '',
       artistEndDate: resolveArtistEndDate(raw.artistEndDate ?? ''),
-      // Per item: `name` alone arrives entity-encoded, markup included — the
-      // `<i>` pair other fields carry raw reaches it as `&lt;i&gt;`. The decode
-      // runs first to expose that pair, then the italic strip removes it.
+      /**
+       * Per item: `name` arrives entity-encoded as a whole, markup included —
+       * the `<i>`/`<em>` pairs other fields carry raw reach it as `&lt;i&gt;` /
+       * `&lt;em&gt;`. Decoding runs first to expose those pairs, then the
+       * italic strip removes them; `role` and `gender` use the standard
+       * strip-then-decode order via `text`.
+       */
       constituents:
         raw.constituents?.map((constituent) => ({
           ...constituent,
-          role: stripItalicTags(constituent.role),
+          role: text(constituent.role),
           name: stripItalicTags(decodeHtmlEntities(constituent.name)),
-          gender: stripItalicTags(constituent.gender),
+          gender: text(constituent.gender),
         })) ?? null,
       objectDate: text(raw.objectDate),
       ...resolveDateRange(raw),
@@ -1106,7 +1080,7 @@ export class MetService {
       // descends into it.
       tags:
         raw.tags?.map((tag) => ({
-          term: stripItalicTags(tag.term),
+          term: text(tag.term),
           AAT_URL: tag.AAT_URL ?? '',
           Wikidata_URL: tag.Wikidata_URL ?? '',
         })) ?? null,

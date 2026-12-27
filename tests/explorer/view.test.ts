@@ -2,6 +2,7 @@
  * @fileoverview Gallery navigation through the host callbacks with a virtual clock.
  * @module tests/explorer/view.test
  */
+import { readFileSync } from 'node:fs';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
@@ -21,29 +22,62 @@ vi.mock('@modelcontextprotocol/ext-apps', () => ({
   }),
 }));
 
-function element() {
-  return {
+interface MockElement {
+  append: (...children: unknown[]) => void;
+  children: MockElement[];
+  disabled: boolean;
+  focus: () => void;
+  hidden: boolean;
+  id: string;
+  onclick: () => unknown;
+  replaceChildren: (...children: unknown[]) => void;
+  setAttribute: () => void;
+  tabIndex: number;
+  tag: string;
+  textContent: string;
+}
+
+function element(tag = 'div'): MockElement {
+  const node: MockElement = {
+    tag,
+    id: '',
+    tabIndex: 0,
     textContent: '',
     disabled: false,
     hidden: false,
+    children: [],
     onclick: async () => {},
-    replaceChildren(..._children: unknown[]) {},
+    focus() {},
+    replaceChildren(...children: unknown[]) {
+      node.children = children as MockElement[];
+    },
     setAttribute() {},
-    append() {},
+    append(...children: unknown[]) {
+      node.children.push(...(children as MockElement[]));
+    },
   };
+  return node;
 }
-const previous = element();
-const next = element();
-const retry = element();
-const status = element();
-const grid = { ...element(), replaceChildren: vi.fn() };
-const nodes = new Map(
+const previous = element('button');
+const next = element('button');
+const retry = element('button');
+const status = element('span');
+const detail = element('section');
+const gridBase = element('section');
+const grid = {
+  ...gridBase,
+  replaceChildren: vi.fn((...children: unknown[]) => {
+    grid.children = children as MockElement[];
+  }),
+};
+const nodes = new Map<string, MockElement>(
   Object.entries({
     '#previous': previous,
     '#next': next,
     '#retry': retry,
     '#status': status,
     '#grid': grid,
+    '#detail': detail,
   }),
 );
 const reply = (structuredContent: Record<string, unknown>) => ({ content: [], structuredContent });
@@ -203,4 +237,80 @@ it('ignores stale responses and pacing timers when the host replaces the launch'
   expect(next.disabled).toBe(true);
   host.ontoolcancelled();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it('passes raw multiline catalog values untouched into gallery cards and detail facts (#73)', async () => {
+  const dagger = {
+    objectID: 453253,
+    title: 'Dagger with Hilt\r\nBlue Bull (Nilgai)',
+    objectDate: 'late 19th \r\ncentury',
+    artistPrefix: 'Attributed to',
+    artistDisplayName: 'Workshop\r\nLine 2',
+    artistSuffix: '',
+    artistRole: 'Maker\r\nGuild',
+    culture: 'South Indian\r\n',
+    medium: 'Hilt: Nephrite\r\nBlade: Watered steel',
+    dimensions: 'Image: 5 in.\r\nMount: 7 in.',
+    department: 'Islamic\r\nArt',
+    creditLine: 'Gift line 1,\r\nGift line 2',
+    isPublicDomain: true,
+  };
+  calls
+    .mockResolvedValueOnce(reply({ total: 1, objectIDs: [453253], nextOffset: null }))
+    .mockResolvedValueOnce(reply({ objects: [dagger], failed: [] }));
+
+  await start('1985.58a, b');
+
+  const [cardButton] = grid.children;
+  expect(cardButton?.tag).toBe('button');
+  const strong = cardButton?.children.find((child) => child.tag === 'strong');
+  const small = cardButton?.children.find((child) => child.tag === 'small');
+  expect(strong?.textContent).toBe(dagger.title);
+  expect(small?.textContent).toBe(`${dagger.objectDate} · #453253`);
+
+  cardButton?.onclick();
+  const article = detail.children.find((child) => child.tag === 'article');
+  const heading = article?.children.find((child) => child.tag === 'h2');
+  const dl = article?.children.find((child) => child.tag === 'dl');
+  expect(heading?.textContent).toBe(dagger.title);
+
+  const facts = new Map<string, string>();
+  const dlChildren = dl?.children ?? [];
+  for (let i = 0; i < dlChildren.length; i += 2) {
+    facts.set(dlChildren[i]!.textContent, dlChildren[i + 1]!.textContent);
+  }
+  expect(facts.get('Date')).toBe(dagger.objectDate);
+  expect(facts.get('Attribution')).toBe('Attributed to Workshop\r\nLine 2');
+  expect(facts.get('Role')).toBe(dagger.artistRole);
+  expect(facts.get('Culture')).toBe(dagger.culture);
+  expect(facts.get('Medium')).toBe(dagger.medium);
+  expect(facts.get('Dimensions')).toBe(dagger.dimensions);
+  expect(facts.get('Department')).toBe(dagger.department);
+  expect(facts.get('Credit')).toBe(dagger.creditLine);
+});
+
+it('preserves line breaks in explorer CSS for gallery text and detail headings/facts (#73)', () => {
+  const html = readFileSync(new URL('../../scripts/explorer/view.html', import.meta.url), 'utf8');
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? '';
+  const preWrapBlocks = [...style.matchAll(/([^{}]+)\{([^{}]*white-space:\s*pre-wrap[^{}]*)\}/g)];
+  const selectors = new Set(
+    preWrapBlocks.flatMap(([, selectorList]) =>
+      selectorList!.split(',').map((selector) => selector.trim().replace(/\s+/g, ' ')),
+    ),
+  );
+  expect(selectors.has('#grid button strong')).toBe(true);
+  expect(selectors.has('#grid button small')).toBe(true);
+  expect(selectors.has('#detail h2')).toBe(true);
+  expect(selectors.has('#detail dd')).toBe(true);
+});
+
+it('uses top-aligned stretch flex column layout on #grid button so row pictures align (#75)', () => {
+  const html = readFileSync(new URL('../../scripts/explorer/view.html', import.meta.url), 'utf8');
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? '';
+  const block = style.match(/#grid button\s*\{([^{}]*)\}/)?.[1] ?? '';
+  expect(block).toContain('display: flex;');
+  expect(block).toContain('flex-direction: column;');
+  expect(block).toContain('justify-content: flex-start;');
+  expect(block).toContain('align-items: stretch;');
+  expect(block).not.toContain('align-content: start');
 });

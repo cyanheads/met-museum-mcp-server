@@ -135,7 +135,7 @@ const objectsOf = (result: ToolResult) =>
 function expectRateLimited(
   result: ToolResult,
   message: string,
-  retryAfter?: string,
+  retryAfter?: number,
 ): ErrorEnvelope {
   const error = errorOf(result);
   expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
@@ -151,11 +151,11 @@ function expectRateLimited(
   const text = textOf(result);
   expect(text).toContain(`Error: ${message}`);
   expect(text).toContain(`Recovery: ${RATE_LIMIT_RECOVERY}`);
-  // The trailer names the raw `Retry-After` value, as a code span, when the Met sent one.
+  // From mcp-ts-core 0.13.28 (#613), data.retryAfter is whole seconds and renders as `retry after <n> s`.
   expect(text).toContain(
     retryAfter === undefined
       ? '(reason upstream_rate_limited)'
-      : `(reason upstream_rate_limited · retry after \`${retryAfter}\`)`,
+      : `(reason upstream_rate_limited · retry after ${retryAfter} s)`,
   );
   expect(text).not.toContain('brief delay');
   return error;
@@ -178,7 +178,7 @@ describe('an HTTP 429 from the Met API (#49)', () => {
   });
 
   describe('MetService classifies a ladder that ends on 429', () => {
-    it('Retry-After past the backoff cap: one request, the wait named, the raw value kept', async () => {
+    it('Retry-After past the backoff cap: one request, the wait named, seconds kept', async () => {
       fetchMock.mockImplementation(throttled);
 
       const err = (await settle(() =>
@@ -190,7 +190,7 @@ describe('an HTTP 429 from the Met API (#49)', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
       expect(err.message).toBe(rateLimitMessage(120));
-      expect(err.data).toEqual({ reason: 'upstream_rate_limited', status: 429, retryAfter: '120' });
+      expect(err.data).toEqual({ reason: 'upstream_rate_limited', status: 429, retryAfter: 120 });
       // The attempt's own error, page included, rides as the cause for the log only.
       expect(JSON.stringify(err.cause?.data)).toContain(PAGE_MARKER);
     });
@@ -224,10 +224,10 @@ describe('an HTTP 429 from the Met API (#49)', () => {
 
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(err.message).toBe(rateLimitMessage(120));
-      expect(err.data.retryAfter).toBe(retryAfter);
+      expect(err.data.retryAfter).toBe(120);
     });
 
-    it('an unparseable Retry-After: the full ladder, no wait named, the raw value kept', async () => {
+    it('an unparseable Retry-After: the full ladder, no wait named, retryAfter omitted', async () => {
       fetchMock.mockImplementation(tooMany('soon'));
 
       const err = (await settle(() =>
@@ -241,7 +241,6 @@ describe('an HTTP 429 from the Met API (#49)', () => {
       expect(err.data).toEqual({
         reason: 'upstream_rate_limited',
         status: 429,
-        retryAfter: 'soon',
       });
     });
 
@@ -256,19 +255,20 @@ describe('an HTTP 429 from the Met API (#49)', () => {
 
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(err.message).toBe(rateLimitMessage(20));
-      expect(err.data).toEqual({ reason: 'upstream_rate_limited', status: 429, retryAfter: '20' });
+      expect(err.data).toEqual({ reason: 'upstream_rate_limited', status: 429, retryAfter: 20 });
     });
 
     it.each([
-      ['0', rateLimitMessage()],
-      ['Wed, 21 Oct 2015 07:28:00 GMT', rateLimitMessage()],
+      ['0', 0, rateLimitMessage()],
+      ['Wed, 21 Oct 2015 07:28:00 GMT', 0, rateLimitMessage()],
       [
         'Thu, 01 Jan 2099 00:00:00 GMT',
+        null,
         'The Met API is rate-limiting requests from this server (HTTP 429) and asked for a wait of more than a day.',
       ],
     ])(
       'Retry-After %s: no zero wait is named, and none longer than a day as seconds',
-      async (retryAfter, message) => {
+      async (retryAfter, expectedSeconds, message) => {
         fetchMock.mockImplementation(tooMany(retryAfter));
 
         const err = (await settle(() =>
@@ -278,7 +278,17 @@ describe('an HTTP 429 from the Met API (#49)', () => {
         )) as ServiceError;
 
         expect(err.message).toBe(message);
-        expect(err.data).toEqual({ reason: 'upstream_rate_limited', status: 429, retryAfter });
+        if (expectedSeconds !== null) {
+          expect(err.data).toEqual({
+            reason: 'upstream_rate_limited',
+            status: 429,
+            retryAfter: expectedSeconds,
+          });
+        } else {
+          expect(err.data).toMatchObject({ reason: 'upstream_rate_limited', status: 429 });
+          expect(typeof err.data.retryAfter).toBe('number');
+          expect(err.data.retryAfter as number).toBeGreaterThan(86_400);
+        }
       },
     );
 
@@ -380,7 +390,7 @@ describe('an HTTP 429 from the Met API (#49)', () => {
       expect(err).toMatchObject({
         code: JsonRpcErrorCode.RateLimited,
         message: rateLimitMessage(120),
-        data: { reason: 'upstream_rate_limited', status: 429, retryAfter: '120' },
+        data: { reason: 'upstream_rate_limited', status: 429, retryAfter: 120 },
       });
     });
   });
@@ -397,7 +407,7 @@ describe('an HTTP 429 from the Met API (#49)', () => {
 
       const result = await settle(run);
 
-      expectRateLimited(result, rateLimitMessage(120), '120');
+      expectRateLimited(result, rateLimitMessage(120), 120);
       expect(textOf(result)).toContain('120-second wait');
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
@@ -418,7 +428,7 @@ describe('an HTTP 429 from the Met API (#49)', () => {
         runToolContract(metSearchCollections, { q: 'horse', departmentId: 11 }),
       );
 
-      expectRateLimited(result, rateLimitMessage(120), '120');
+      expectRateLimited(result, rateLimitMessage(120), 120);
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
@@ -427,7 +437,7 @@ describe('an HTTP 429 from the Met API (#49)', () => {
 
       const result = await settle(() => runToolContract(metListObjects, { departmentId: 10 }));
 
-      expectRateLimited(result, rateLimitMessage(120), '120');
+      expectRateLimited(result, rateLimitMessage(120), 120);
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
   });
@@ -440,7 +450,7 @@ describe('an HTTP 429 from the Met API (#49)', () => {
 
       const result = await settle(() => runToolContract(metGetObject, { objectIDs: [436535] }));
 
-      expectRateLimited(result, `No object could be fetched. ${rateLimitMessage(120)}`, '120');
+      expectRateLimited(result, `No object could be fetched. ${rateLimitMessage(120)}`, 120);
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
@@ -449,7 +459,7 @@ describe('an HTTP 429 from the Met API (#49)', () => {
 
       const result = await settle(() => runToolContract(metGetObject, { objectIDs: twenty }));
 
-      expectRateLimited(result, `No object could be fetched. ${rateLimitMessage(120)}`, '120');
+      expectRateLimited(result, `No object could be fetched. ${rateLimitMessage(120)}`, 120);
       // MET_BATCH_CONCURRENCY (5) requests.
       expect(fetchMock).toHaveBeenCalledTimes(5);
       expect(new Set(fetchMock.mock.calls.map((c) => objectIdOf(c[0])))).toEqual(
@@ -569,7 +579,7 @@ describe('an HTTP 429 from the Met API (#49)', () => {
       expectRateLimited(
         result,
         `No object could be fetched. ${rateLimitMessage(120)} The other 5 of 25 distinct object IDs, past the per-call cap of 20, were not requested.`,
-        '120',
+        120,
       );
       expect(fetchMock).toHaveBeenCalledTimes(5);
     });
@@ -581,7 +591,7 @@ describe('an HTTP 429 from the Met API (#49)', () => {
 
       const result = await settle(() => runToolContract(metGetObject, { objectIDs: [1001, 1002] }));
 
-      expectRateLimited(result, `No object could be fetched. ${rateLimitMessage(120)}`, '120');
+      expectRateLimited(result, `No object could be fetched. ${rateLimitMessage(120)}`, 120);
       // 1001's one request and 1002's four-attempt ladder.
       expect(fetchMock).toHaveBeenCalledTimes(5);
     });
@@ -598,7 +608,7 @@ describe('an HTTP 429 from the Met API (#49)', () => {
         runToolContract(metGetObject, { objectIDs: [1001, 1002, 1003] }),
       );
 
-      expectRateLimited(result, `No object could be fetched. ${rateLimitMessage(120)}`, '120');
+      expectRateLimited(result, `No object could be fetched. ${rateLimitMessage(120)}`, 120);
     });
 
     it('still ends as upstream_blocked when a 403 sits beside the throttle', async () => {

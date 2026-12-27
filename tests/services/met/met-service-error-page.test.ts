@@ -239,7 +239,7 @@ describe('no HTTP failure a Met tool returns carries the upstream page (#45)', (
       // A Retry-After past the cap fails fast after one request.
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
-      expect(err.data).toEqual({ reason: 'upstream_rate_limited', status: 429, retryAfter: '120' });
+      expect(err.data).toEqual({ reason: 'upstream_rate_limited', status: 429, retryAfter: 120 });
       expectPageFree(err);
     });
 

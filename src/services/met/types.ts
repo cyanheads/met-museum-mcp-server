@@ -96,9 +96,11 @@ export interface RawConstituent {
   constituentWikidata_URL: string;
   gender: string;
   /**
-   * Entity-encoded on the wire (`Tiffany &amp; Co.`, `World&#39;s Views
-   * Series`), unlike `artistDisplayName` on the same record, which carries the
-   * decoded spelling. No other field the tool returns arrives encoded.
+   * Entity-encoded as a whole on the wire (`Tiffany &amp; Co.`, `World&#39;s
+   * Views Series`), markup included — unlike `artistDisplayName` on the same
+   * record (which carries the decoded spelling) and other free-text fields
+   * (which send formatting tags raw and only sporadically carry character
+   * references such as `&ouml;` in `title` on `312398`/`312399`).
    */
   name: string;
   role: string;

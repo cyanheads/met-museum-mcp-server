@@ -15,6 +15,7 @@ import {
   createMockContext,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { z } from 'zod';
 import { metGetObject } from '@/mcp-server/tools/definitions/met-get-object.tool.js';
@@ -25,7 +26,6 @@ import {
   initMetService,
   OBJECT_IDS_CACHE_MAX_BYTES,
 } from '@/services/met/met-service.js';
-import { escapeMarkdown } from '@/utils/markdown.js';
 import { readMarkdownText } from '../../helpers/read-markdown-text.js';
 
 /** JSON response with a real body stream for fetchWithTimeout's deadline wrapper. */
@@ -572,6 +572,161 @@ const rawObjects = {
     artistEndDate: '1800',
     objectDate: 'blade, 18th century; mounting, 19th century',
     objectURL: 'https://www.metmuseum.org/art/collection/search/21830',
+  },
+
+  /** 312398 — named HTML Latin-1 letter entity `&ouml;` in `title`. Trimmed to normalized fields. */
+  encodedTitleMale: {
+    objectID: 312398,
+    accessionNumber: '1979.206.193',
+    accessionYear: '1979',
+    department: 'The Michael C. Rockefeller Wing',
+    objectName: 'Male figure',
+    title: 'Made&ouml; (ambivalent spirit) altar figure',
+    culture: 'Senufo peoples',
+    artistRole: 'Artist',
+    artistDisplayName: 'Senufo artist',
+    constituents: [
+      {
+        constituentID: 219151,
+        role: 'Artist',
+        name: 'Senufo artist',
+        constituentULAN_URL: '',
+        constituentWikidata_URL: '',
+        gender: '',
+      },
+    ],
+    objectDate: 'late 19th–mid-20th century',
+    objectBeginDate: 1870,
+    objectEndDate: 1960,
+    medium: 'Wood, pigment',
+    city: 'Korhogo',
+    country: "Côte d'Ivoire",
+    river: 'Bandama River',
+    classification: 'Wood-Sculpture',
+    metadataDate: '2025-12-20T04:50:39.43Z',
+    objectURL: 'https://www.metmuseum.org/art/collection/search/312398',
+    tags: [
+      {
+        term: 'Men',
+        AAT_URL: 'http://vocab.getty.edu/page/aat/300025928',
+        Wikidata_URL: 'https://www.wikidata.org/wiki/Q8441',
+      },
+    ],
+    GalleryNumber: '341',
+  },
+
+  /** 312399 — sibling record with `&ouml;` in `title`. Trimmed to normalized fields. */
+  encodedTitleFemale: {
+    objectID: 312399,
+    accessionNumber: '1979.206.194',
+    accessionYear: '1979',
+    department: 'The Michael C. Rockefeller Wing',
+    objectName: 'Female figure',
+    title: 'Made&ouml; (ambivalent spirit) altar figure',
+    culture: 'Senufo peoples',
+    artistRole: 'Artist',
+    artistDisplayName: 'Senufo artist',
+    constituents: [
+      {
+        constituentID: 219151,
+        role: 'Artist',
+        name: 'Senufo artist',
+        constituentULAN_URL: '',
+        constituentWikidata_URL: '',
+        gender: '',
+      },
+    ],
+    objectDate: 'late 19th–mid-20th century',
+    objectBeginDate: 1870,
+    objectEndDate: 1960,
+    medium: 'Wood, pigment',
+    city: 'Korhogo region',
+    country: "Côte d'Ivoire",
+    river: 'Bandama River region',
+    classification: 'Wood-Sculpture',
+    metadataDate: '2025-12-20T04:50:39.43Z',
+    objectURL: 'https://www.metmuseum.org/art/collection/search/312399',
+    tags: [
+      {
+        term: 'Female Nudes',
+        AAT_URL: 'http://vocab.getty.edu/page/aat/300189568',
+        Wikidata_URL: 'https://www.wikidata.org/wiki/Q40446',
+      },
+    ],
+    GalleryNumber: '341',
+  },
+
+  /** 544826 — raw `<em>…</em>` pair in `medium`. Trimmed to normalized fields. */
+  emphasisMedium: {
+    objectID: 544826,
+    isHighlight: true,
+    accessionNumber: '30.8.45a–c',
+    accessionYear: '1930',
+    isPublicDomain: true,
+    primaryImage: 'https://images.metmuseum.org/CRDImages/eg/original/DP-17705-001.jpg',
+    primaryImageSmall: 'https://images.metmuseum.org/CRDImages/eg/web-large/DP-17705-001.jpg',
+    additionalImages: ['https://images.metmuseum.org/CRDImages/eg/original/DP-17705-002.jpg'],
+    constituents: null,
+    department: 'Egyptian Art',
+    objectName: 'Chair, Arm Panel',
+    title: 'Arm Panel From a Ceremonial Chair of Thutmose IV',
+    period: 'New Kingdom',
+    dynasty: 'Dynasty 18',
+    reign: 'reign of Thutmose IV',
+    objectDate: 'ca. 1396–1386 BCE',
+    objectBeginDate: -1400,
+    objectEndDate: -1390,
+    medium: 'Wood (<em>Ficus sycomorus</em>?)',
+    measurements: [
+      {
+        elementName: 'Overall',
+        elementDescription: null,
+        elementMeasurements: { Height: 26, Thickness: 2.2, Width: 30 },
+      },
+    ],
+    geographyType: 'From',
+    country: 'Egypt',
+    region: 'Upper Egypt, Thebes',
+    subregion: 'Valley of the Kings',
+    locale: 'Tomb of Thutmose IV (KV 43)',
+    excavation: 'Davis/Carter excavations, 1903',
+    metadataDate: '2026-09-09T04:58:15.453Z',
+    objectURL: 'https://www.metmuseum.org/art/collection/search/544826',
+    objectWikidata_URL: 'https://www.wikidata.org/wiki/Q29385849',
+    GalleryNumber: '119',
+  },
+
+  /** 544141 — raw `<em>…</em>` pair in `title`. Trimmed to normalized fields. */
+  emphasisTitle: {
+    objectID: 544141,
+    accessionNumber: '08.200.6',
+    accessionYear: '1908',
+    isPublicDomain: true,
+    primaryImage: 'https://images.metmuseum.org/CRDImages/eg/original/DP-38975-001.jpg',
+    primaryImageSmall: 'https://images.metmuseum.org/CRDImages/eg/web-large/DP-38975-001.jpg',
+    constituents: null,
+    department: 'Egyptian Art',
+    objectName: 'Relief, temple of Amenemhat I',
+    title:
+      'Lintel depicting Horus offering an <em>ankh</em> sign to the Horus name of King Amenemhat I',
+    period: 'Middle Kingdom',
+    dynasty: 'Dynasty 12',
+    reign: 'reign of Amenemhat I -Senwosret I',
+    objectDate: 'ca. 1981–1952 BCE',
+    objectBeginDate: -1986,
+    objectEndDate: -1947,
+    medium: 'Limestone, paint',
+    geographyType: 'From',
+    country: 'Egypt',
+    region: 'Memphite Region',
+    subregion: 'Lisht North',
+    locale: 'Pyramid Temple of Amenemhat I',
+    locus: 're-used in foundation',
+    excavation: 'MMA excavations, 1907–08',
+    metadataDate: '2026-07-25T04:56:29.49Z',
+    objectURL: 'https://www.metmuseum.org/art/collection/search/544141',
+    objectWikidata_URL: 'https://www.wikidata.org/wiki/Q116249517',
+    GalleryNumber: '108',
   },
 
   /**
@@ -1660,7 +1815,7 @@ describe('MetService', () => {
     it.each([
       ['"artist"', 'artist'],
       ['true', true],
-      ['"Title"', 'Title'],
+      ['"subject"', 'subject'],
     ])('rejects matchField %s at the schema, before any request (#35)', async (_label, value) => {
       const result = await runToolContract(metSearchCollections, {
         q: 'sunflower',
@@ -1673,6 +1828,22 @@ describe('MetService', () => {
       );
       expect(textOf(result)).toContain('matchField');
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('repairs matchField casing ("Title" -> "title") via mcp-ts-core string_as_option', async () => {
+      fetchMock.mockImplementation(searchUpstream(36));
+      const result = await runToolContract(metSearchCollections, {
+        q: 'sunflower',
+        matchField: 'Title',
+      } as unknown as z.input<typeof metSearchCollections.input>);
+
+      expect(result.isError).toBeFalsy();
+      expect((result.structuredContent as { effectiveQuery: string }).effectiveQuery).toBe(
+        'q="sunflower", matchField="title"',
+      );
+      expect(searchRequests(fetchMock).map((url) => url.search)).toEqual([
+        '?q=sunflower&offset=0&limit=20&title=true',
+      ]);
     });
 
     it('accepts matchField title and tags, each a one-request page on both surfaces (#35)', async () => {
@@ -2643,20 +2814,25 @@ describe('MetService', () => {
         expect(record?.title).toBe('Chocolate Pot');
       });
 
-      it('decodes an encoded &lt;i&gt; pair first, then strips it as the italic tag it is', async () => {
-        // `name` is entity-encoded as a whole, so the <i> markup other fields
-        // carry raw arrives here encoded; the decode runs first to expose it.
+      it('decodes an encoded &lt;i&gt; or &lt;em&gt; pair first, then strips it as the italic tag it is', async () => {
+        /**
+         * `name` is entity-encoded as a whole, so the `<i>`/`<em>` markup other
+         * fields carry raw arrives here encoded; decoding runs first to expose it.
+         */
         fetchMock.mockResolvedValue(
           jsonResponse({
             ...rawObjects.stillActiveMaker,
             constituents: [
-              { ...rawObjects.stillActiveMaker.constituents[0], name: '&lt;i&gt;Tsuba&lt;/i&gt;' },
+              {
+                ...rawObjects.stillActiveMaker.constituents[0],
+                name: '&lt;i&gt;Tsuba&lt;/i&gt; &amp; &lt;EM&gt;ankh&lt;/em&gt;',
+              },
             ],
           }),
         );
         const record = await getMetService().getObject(20121, ...call());
 
-        expect(record?.constituents?.[0]?.name).toBe('Tsuba');
+        expect(record?.constituents?.[0]?.name).toBe('Tsuba & ankh');
       });
 
       it('strips a raw <i> pair and decodes the rest of the same name', async () => {
@@ -2835,9 +3011,9 @@ describe('MetService', () => {
       });
 
       it('leaves every other tag-like sequence literal', async () => {
-        // None of these is the exact `<i>` or `</i>` token.
+        // None of these is the exact `<i>`, `</i>`, `<em>`, or `</em>` token.
         const title =
-          'A <b>b</b> <i class="x">c</ i> <em>d</em> < i>e <i >f <iframe> <ii> &lt;i&gt; <\\i>';
+          'A <b>b</b> <i class="x">c</ i> <em class="y">d</ em> < i>e <i >f <em >g <iframe> <ii> <Tiraz> <\\i>';
         fetchMock.mockResolvedValue(jsonResponse({ ...rawObjects.italicTitle, title }));
         const record = await getMetService().getObject(21814, ...call());
 
@@ -2869,6 +3045,342 @@ describe('MetService', () => {
         );
         expect(text).toContain('## Sword \\<b>guard\\</b> (Tsuba) — Object 999');
         expect(text).not.toMatch(/\\?<\/?i>/i);
+      });
+    });
+
+    /**
+     * Catalog free-text fields occasionally carry HTML character references
+     * (`&ouml;` in `title` on 312398/312399) and raw `<em>`/`</em>` tags
+     * (`medium` on 544826, `title` on 544141). Non-constituent free text strips
+     * exact raw `<i>`/`<em>` first and then decodes entities once so encoded
+     * tags (`&lt;i&gt;`, `&lt;em&gt;`) stay literal; `constituents[].name`
+     * keeps decode-before-strip because it arrives entity-encoded as a whole.
+     */
+    describe('HTML entities and <em> tags across free-text fields (#74)', () => {
+      it('leaves every URL, identifier, and date field untouched when carrying entities or italic tags', async () => {
+        const untouched = {
+          objectID: 999,
+          objectURL:
+            'https://www.metmuseum.org/art/collection/search/999?a=1&ouml;=2&amp;b=<i>3</i>',
+          primaryImage: 'https://images.metmuseum.org/a/<em>1</em>&ouml;.jpg',
+          primaryImageSmall: 'https://images.metmuseum.org/a/<i>2</i>&amp;.jpg',
+          additionalImages: [
+            'https://images.metmuseum.org/a/<em>3</em>&ouml;.jpg',
+            'https://images.metmuseum.org/a/<i>4</i>&lt;i&gt;.jpg',
+          ],
+          objectWikidata_URL: 'https://www.wikidata.org/wiki/Q1?x=&ouml;&<em>y</em>',
+          accessionNumber: '1979.&ouml;.<i>1</i>.<em>2</em>',
+          accessionYear: '1979&amp;<em>a</em>',
+          artistBeginDate: '1837&amp;<i>a</i>',
+          artistEndDate: '1890&amp;<em>b</em>',
+          GalleryNumber: '341&ouml;<em>A</em>',
+          metadataDate: '2025-12-20T04:50:39.43Z&amp;<i>x</i>',
+          constituents: [
+            {
+              constituentID: 1,
+              role: 'Artist',
+              name: 'Maker',
+              constituentULAN_URL: 'http://vocab.getty.edu/page/ulan/1?q=&ouml;&<em>a</em>',
+              constituentWikidata_URL: 'https://www.wikidata.org/wiki/Q2?q=&amp;&<i>b</i>',
+              gender: '',
+            },
+          ] as const,
+          tags: [
+            {
+              term: 'Men',
+              AAT_URL: 'http://vocab.getty.edu/page/aat/1?q=&ouml;&<em>a</em>',
+              Wikidata_URL: 'https://www.wikidata.org/wiki/Q3?q=&amp;&<i>b</i>',
+            },
+          ] as const,
+        };
+        fetchMock.mockResolvedValue(jsonResponse(untouched));
+        const record = await getMetService().getObject(999, ...call());
+
+        expect(record).toMatchObject({
+          objectURL: untouched.objectURL,
+          primaryImage: untouched.primaryImage,
+          primaryImageSmall: untouched.primaryImageSmall,
+          additionalImages: untouched.additionalImages,
+          objectWikidata_URL: untouched.objectWikidata_URL,
+          accessionNumber: untouched.accessionNumber,
+          accessionYear: untouched.accessionYear,
+          artistBeginDate: untouched.artistBeginDate,
+          artistEndDate: untouched.artistEndDate,
+          GalleryNumber: untouched.GalleryNumber,
+          metadataDate: untouched.metadataDate,
+          constituents: [
+            {
+              constituentULAN_URL: untouched.constituents[0].constituentULAN_URL,
+              constituentWikidata_URL: untouched.constituents[0].constituentWikidata_URL,
+            },
+          ],
+          tags: [
+            {
+              AAT_URL: untouched.tags[0].AAT_URL,
+              Wikidata_URL: untouched.tags[0].Wikidata_URL,
+            },
+          ],
+        });
+      });
+
+      it('decodes &ouml; in 312398 and 312399 titles', async () => {
+        fetchMock.mockResolvedValue(jsonResponse(rawObjects.encodedTitleMale));
+        const male = await getMetService().getObject(312398, ...call());
+        fetchMock.mockResolvedValue(jsonResponse(rawObjects.encodedTitleFemale));
+        const female = await getMetService().getObject(312399, ...call());
+
+        expect(male?.title).toBe('Madeö (ambivalent spirit) altar figure');
+        expect(female?.title).toBe('Madeö (ambivalent spirit) altar figure');
+      });
+
+      it('strips raw <em> pairs from 544826 medium and 544141 title', async () => {
+        fetchMock.mockResolvedValue(jsonResponse(rawObjects.emphasisMedium));
+        const chair = await getMetService().getObject(544826, ...call());
+        fetchMock.mockResolvedValue(jsonResponse(rawObjects.emphasisTitle));
+        const lintel = await getMetService().getObject(544141, ...call());
+
+        expect(chair?.medium).toBe('Wood (Ficus sycomorus?)');
+        expect(lintel?.title).toBe(
+          'Lintel depicting Horus offering an ankh sign to the Horus name of King Amenemhat I',
+        );
+      });
+
+      it('strips <EM> and </EM> regardless of case', async () => {
+        fetchMock.mockResolvedValue(
+          jsonResponse({
+            objectID: 999,
+            title: '<EM>ankh</EM> and <Em>Ficus</eM> and <I>Tsuba</I>',
+          }),
+        );
+        const record = await getMetService().getObject(999, ...call());
+
+        expect(record?.title).toBe('ankh and Ficus and Tsuba');
+      });
+
+      it('strips raw <i>/<em> first then decodes entities once across every free-text field', async () => {
+        const raw =
+          '<em>Ficus</em> <i>x</i> Made&ouml; &amp;ouml; &lt;i&gt;y&lt;/i&gt; &lt;em&gt;z&lt;/em&gt;';
+        const cleaned = 'Ficus x Madeö &ouml; <i>y</i> <em>z</em>';
+        const topLevel = [
+          'title',
+          'department',
+          'objectName',
+          'classification',
+          'artistPrefix',
+          'artistDisplayName',
+          'artistSuffix',
+          'artistRole',
+          'artistDisplayBio',
+          'artistNationality',
+          'objectDate',
+          'medium',
+          'dimensions',
+          'culture',
+          'period',
+          'dynasty',
+          'reign',
+          'portfolio',
+          'creditLine',
+          'rightsAndReproduction',
+          'country',
+          'region',
+        ];
+        const findspot = [
+          'geographyType',
+          'city',
+          'state',
+          'county',
+          'subregion',
+          'locale',
+          'locus',
+          'excavation',
+          'river',
+        ];
+        const each = (keys: string[], value: string) =>
+          Object.fromEntries(keys.map((key) => [key, value]));
+        fetchMock.mockResolvedValue(
+          jsonResponse({
+            objectID: 999,
+            ...each([...topLevel, ...findspot], raw),
+            measurements: [
+              {
+                elementName: raw,
+                elementDescription: raw,
+                elementMeasurements: { Height: 1 },
+              },
+              {
+                elementName: '<em>Overall</em> &eacute;',
+                elementDescription: null,
+                elementMeasurements: { Width: 2 },
+              },
+            ],
+            tags: [{ term: raw, AAT_URL: null, Wikidata_URL: null }],
+            constituents: [
+              {
+                constituentID: 1,
+                role: raw,
+                name: raw,
+                constituentULAN_URL: '',
+                constituentWikidata_URL: '',
+                gender: raw,
+              },
+            ],
+          }),
+        );
+        const record = await getMetService().getObject(999, ...call());
+
+        expect(record).toMatchObject({
+          ...each(topLevel, cleaned),
+          geography: each(findspot, cleaned),
+          measurements: [
+            {
+              elementName: cleaned,
+              elementDescription: cleaned,
+              elementMeasurements: { Height: 1 },
+            },
+            { elementName: 'Overall é', elementDescription: '', elementMeasurements: { Width: 2 } },
+          ],
+          tags: [{ term: cleaned, AAT_URL: '', Wikidata_URL: '' }],
+          constituents: [
+            {
+              role: cleaned,
+              // constituents[].name decodes first then strips, so &lt;i&gt; and &lt;em&gt; are stripped too.
+              name: 'Ficus x Madeö &ouml; y z',
+              gender: cleaned,
+            },
+          ],
+        });
+      });
+
+      it('resolves departmentId after stripping tags and decoding entities in department', async () => {
+        fetchMock.mockResolvedValue(
+          jsonResponse({ objectID: 999, department: '<em>Egyptian Art</em>' }),
+        );
+        const record = await getMetService().getObject(999, ...call());
+
+        expect(record?.department).toBe('Egyptian Art');
+        expect(record?.departmentId).toBe(10);
+      });
+
+      it('preserves wrong-case, unknown, refused numeric, and non-exact tag sequences literal', async () => {
+        const value =
+          'Fran&#x1F;çois &OUML; &bogus; &times; &divide; &nbsp; &amp &#xD800; A & B <Tiraz> <b>b</b> <i class="x">c <em >d</em > <e<em>m>x</e</em>m>';
+        fetchMock.mockResolvedValue(
+          jsonResponse({
+            objectID: 999,
+            title: value,
+            medium: '<i class="x">note</i> &#39;ok&#39;',
+            constituents: [
+              {
+                constituentID: 1,
+                role: '&amp;lt;i&gt;role',
+                name: '&amp;lt;em&gt;Studio&amp;lt;/em&gt; &lt;b&gt;Co.&lt;/b&gt; &ouml; &OUML;',
+                constituentULAN_URL: '',
+                constituentWikidata_URL: '',
+                gender: '',
+              },
+            ],
+          }),
+        );
+        const record = await getMetService().getObject(999, ...call());
+
+        expect(record?.title).toBe(
+          'Fran&#x1F;çois &OUML; &bogus; &times; &divide; &nbsp; &amp &#xD800; A & B <Tiraz> <b>b</b> <i class="x">c <em >d</em > <em>x</em>',
+        );
+        expect(record?.medium).toBe('<i class="x">note \'ok\'');
+        expect(record?.constituents?.[0]?.role).toBe('&lt;i>role');
+        expect(record?.constituents?.[0]?.name).toBe('&lt;em>Studio&lt;/em> <b>Co.</b> ö &OUML;');
+      });
+
+      it('surfaces decoded text on both structuredContent and content[], escaping decoded Markdown specials', async () => {
+        const combined = {
+          objectID: 998,
+          title:
+            'Study of <em>&lt;Tiraz&gt;</em> &#42;gold&#42; &#95;silk&#95; &ouml; &lt;i&gt;note&lt;/i&gt;',
+          medium: 'Wood (<em>Ficus</em>) &amp;ouml; &lt;em&gt;x&lt;/em&gt;',
+          constituents: [
+            {
+              constituentID: 7,
+              role: '<em>Maker</em> &amp; &lt;i&gt;Lead&lt;/i&gt;',
+              name: '&lt;em&gt;Atelier&lt;/em&gt; &ouml; &lt;b&gt;Co.&lt;/b&gt;',
+              constituentULAN_URL: '',
+              constituentWikidata_URL: '',
+              gender: '<em>F</em> &eacute;',
+            },
+          ],
+          tags: [
+            {
+              term: '<em>Birds</em> &ouml; &lt;i&gt;tag&lt;/i&gt;',
+              AAT_URL: null,
+              Wikidata_URL: null,
+            },
+          ],
+        };
+        fetchMock.mockImplementation(
+          objectsUpstream(
+            rawObjects.encodedTitleMale,
+            rawObjects.encodedTitleFemale,
+            rawObjects.emphasisMedium,
+            rawObjects.emphasisTitle,
+            combined,
+          ),
+        );
+        const result = await runToolContract(metGetObject, {
+          objectIDs: [312398, 312399, 544826, 544141, 998],
+        });
+
+        const { objects } = result.structuredContent as GetObjectOutput;
+        expect(objects.map((o) => [o.objectID, o.title, o.medium])).toEqual([
+          [312398, 'Madeö (ambivalent spirit) altar figure', 'Wood, pigment'],
+          [312399, 'Madeö (ambivalent spirit) altar figure', 'Wood, pigment'],
+          [544826, 'Arm Panel From a Ceremonial Chair of Thutmose IV', 'Wood (Ficus sycomorus?)'],
+          [
+            544141,
+            'Lintel depicting Horus offering an ankh sign to the Horus name of King Amenemhat I',
+            'Limestone, paint',
+          ],
+          [998, 'Study of <Tiraz> *gold* _silk_ ö <i>note</i>', 'Wood (Ficus) &ouml; <em>x</em>'],
+        ]);
+        expect(objects[4]?.constituents?.[0]).toMatchObject({
+          role: 'Maker & <i>Lead</i>',
+          name: 'Atelier ö <b>Co.</b>',
+          gender: 'F é',
+        });
+        expect(objects[4]?.tags?.[0]?.term).toBe('Birds ö <i>tag</i>');
+
+        const text = textOf(result);
+        expect(sectionFor(text, 312398)).toContain(
+          '## Madeö (ambivalent spirit) altar figure — Object 312398',
+        );
+        expect(sectionFor(text, 312399)).toContain(
+          '## Madeö (ambivalent spirit) altar figure — Object 312399',
+        );
+        expect(sectionFor(text, 544826)).toContain('**Medium:** Wood (Ficus sycomorus?)');
+        expect(sectionFor(text, 544141)).toContain(
+          '## Lintel depicting Horus offering an ankh sign to the Horus name of King Amenemhat I — Object 544141',
+        );
+        for (const id of [312398, 312399, 544826, 544141]) {
+          expect(sectionFor(text, id)).not.toContain('&ouml;');
+          expect(sectionFor(text, id)).not.toMatch(/\\?<\/?em>/i);
+        }
+
+        const section998 = sectionFor(text, 998);
+        expect(section998).toContain(
+          '## Study of \\<Tiraz> \\*gold\\* \\_silk\\_ ö \\<i>note\\</i> — Object 998',
+        );
+        expect(section998).toContain('**Medium:** Wood (Ficus) \\&ouml; \\<em>x\\</em>');
+        expect(section998).toContain(
+          'constituentID:7 Atelier ö \\<b>Co.\\</b> (Maker & \\<i>Lead\\</i>, F é)',
+        );
+        expect(section998).toContain('**Tags:** Birds ö \\<i>tag\\</i>');
+
+        const rendered998 = readMarkdownText(section998);
+        expect(rendered998).toContain('Study of <Tiraz> *gold* _silk_ ö <i>note</i> — Object 998');
+        expect(rendered998).toContain('Medium: Wood (Ficus) &ouml; <em>x</em>');
+        expect(rendered998).toContain(
+          'constituentID:7 Atelier ö <b>Co.</b> (Maker & <i>Lead</i>, F é)',
+        );
+        expect(rendered998).toContain('Tags: Birds ö <i>tag</i>');
       });
     });
 
@@ -3089,8 +3601,8 @@ describe('MetService', () => {
         const { objects } = result.structuredContent as GetObjectOutput;
         expect([objects[0]?.reign, objects[0]?.portfolio]).toEqual([reign, portfolio]);
         const text = textOf(result);
-        expect(text).toContain(`**Reign:** ${escapeMarkdown(reign)}`);
-        expect(text).toContain(`**Portfolio:** ${escapeMarkdown(portfolio)}`);
+        expect(text).toContain(`**Reign:** ${escapeMarkdownInline(reign)}`);
+        expect(text).toContain(`**Portfolio:** ${escapeMarkdownInline(portfolio)}`);
         expect(text).not.toContain(reign);
         expect(text).not.toContain(portfolio);
       });

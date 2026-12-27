@@ -12,15 +12,18 @@
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { createInMemoryStorage, createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import MarkdownIt from 'markdown-it';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { metGetObject } from '@/mcp-server/tools/definitions/met-get-object.tool.js';
 import { metListDepartments } from '@/mcp-server/tools/definitions/met-list-departments.tool.js';
+import { metListObjects } from '@/mcp-server/tools/definitions/met-list-objects.tool.js';
 import { metSearchCollections } from '@/mcp-server/tools/definitions/met-search-collections.tool.js';
 import { initMetService } from '@/services/met/met-service.js';
-import { escapeMarkdown } from '@/utils/markdown.js';
+import { readMarkdownText } from './helpers/read-markdown-text.js';
 
 /** Every character in the escape set, so any missed field shows up. */
 const PROBE_METACHARACTERS = '[*_`\\<]';
+const markdown = new MarkdownIt('commonmark');
 
 /**
  * Upstream string leaves that reach `content[]` as a link destination when — and
@@ -28,9 +31,9 @@ const PROBE_METACHARACTERS = '[*_`\\<]';
  *
  * They arrive from the Met API like every prose field and none is reliably a
  * URL, so a backslash-escaped destination is not the fix (it breaks the link)
- * and passing the value through untouched is not either. Both halves are
- * exercised below: a parsing value must survive verbatim, a non-parsing one must
- * come through the prose escaper.
+ * and passing the value through untouched is not either. All three cases are
+ * exercised below: a parsing single-line value must survive verbatim, while a
+ * non-parsing or multi-line value must come through `escapeMarkdownInline`.
  */
 const URL_SHAPED_PATHS = new Set([
   'objects[].objectURL',
@@ -47,13 +50,6 @@ const URL_SHAPED_PATHS = new Set([
 /** Composed by the handler, not carried from upstream — nothing to escape. */
 const SERVER_COMPOSED_PATHS = new Set(['failed[].error']);
 
-/**
- * Upstream text that keeps its line breaks in `content[]`, rendered through the
- * framework's `escapeMarkdownInline` rather than the collapsing `escapeMarkdown`.
- * Its probe adds a CRLF and a later line that opens with a heading marker.
- */
-const LINE_KEEPING_PATHS = new Set(['objects[].dimensions']);
-
 /** Path-derived tag so a mis-rendered field names itself in the failure. */
 function tagFor(path: string): string {
   return path.replace(/[^A-Za-z0-9]+/g, 'Q');
@@ -64,9 +60,13 @@ function urlFor(path: string): string {
   return `https://example.com/u_${tagFor(path)}`;
 }
 
+/**
+ * Every prose field preserves line breaks through `escapeMarkdownInline`, so
+ * every prose probe adds a CRLF and a later line opening with a heading marker.
+ */
 function probeFor(path: string): string {
   const probe = `PROBE${tagFor(path)}${PROBE_METACHARACTERS}`;
-  return LINE_KEEPING_PATHS.has(path) ? `${probe}\r\n# ${probe}` : probe;
+  return `${probe}\r\n# ${probe}`;
 }
 
 /**
@@ -78,17 +78,24 @@ function hostileFor(path: string): string {
 }
 
 /**
- * The value a path carries whenever it is expected to render as escaped prose —
- * a plain probe for a prose field, the hostile look-alike for a URL-shaped one.
+ * A URL-shaped value that WHATWG `URL.parse` would accept after stripping CR/LF
+ * — `isHttpUrl` must reject it so it falls back to `escapeMarkdownInline`.
  */
-function proseValueFor(path: string): string {
-  return URL_SHAPED_PATHS.has(path) ? hostileFor(path) : probeFor(path);
+function multilineUrlFor(path: string): string {
+  return `https://example.com/u_${tagFor(path)}\r\n# ${tagFor(path)}`;
 }
 
-/** The prose value as `format()` must render it, by the escaper its path takes. */
-function escapedFor(path: string): string {
-  const value = proseValueFor(path);
-  return LINE_KEEPING_PATHS.has(path) ? escapeMarkdownInline(value) : escapeMarkdown(value);
+/**
+ * The value a path carries whenever it is expected to render as escaped prose.
+ */
+function proseValueFor(path: string, urlMode: 'hostile' | 'multiline' = 'hostile'): string {
+  if (!URL_SHAPED_PATHS.has(path)) return probeFor(path);
+  return urlMode === 'multiline' ? multilineUrlFor(path) : hostileFor(path);
+}
+
+/** The prose value as `format()` must render it through `escapeMarkdownInline`. */
+function escapedFor(path: string, urlMode: 'hostile' | 'multiline' = 'hostile'): string {
+  return escapeMarkdownInline(proseValueFor(path, urlMode));
 }
 
 type ZodDef = {
@@ -114,9 +121,10 @@ interface Synthetic {
 /**
  * How the URL-shaped leaves are populated for one pass: `'valid'` gives each a
  * real https URL (which must reach `content[]` untouched), `'hostile'` gives it
- * a value that only looks like one (which must reach `content[]` escaped).
+ * a value that only looks like one, and `'multiline'` gives it a URL carrying
+ * CRLF + `# ` (both must reach `content[]` escaped).
  */
-type UrlMode = 'valid' | 'hostile';
+type UrlMode = 'valid' | 'hostile' | 'multiline';
 
 /**
  * Build a fully populated synthetic result from an output schema, tagging every
@@ -177,7 +185,8 @@ function synthesize(
       if (URL_SHAPED_PATHS.has(path) && urlMode === 'valid') {
         return { value: urlFor(path), probes: [], urls: [path] };
       }
-      return { value: proseValueFor(path), probes: [path], urls: [] };
+      const mode = urlMode === 'multiline' ? 'multiline' : 'hostile';
+      return { value: proseValueFor(path, mode), probes: [path], urls: [] };
     }
     case 'number':
     case 'int':
@@ -202,6 +211,7 @@ function render(format: unknown, value: unknown): string {
 const tools = [
   { name: 'met_get_object', def: metGetObject },
   { name: 'met_list_departments', def: metListDepartments },
+  { name: 'met_list_objects', def: metListObjects },
   { name: 'met_search_collections', def: metSearchCollections },
 ] as const;
 
@@ -213,6 +223,9 @@ describe('content[] escaping — every tool, every rendered upstream text field'
 
       const hostile = synthesize(def.output, 'hostile');
       const hostileText = render(def.format!, hostile.value);
+
+      const multilineUrls = synthesize(def.output, 'multiline');
+      const multilineUrlsText = render(def.format!, multilineUrls.value);
 
       it('renders every upstream text field escaped, and none of them raw', () => {
         const unescaped = valid.probes.filter((path) => validText.includes(proseValueFor(path)));
@@ -237,6 +250,18 @@ describe('content[] escaping — every tool, every rendered upstream text field'
         expect(missing, 'these paths render neither raw nor escaped').toEqual([]);
       });
 
+      it('escapes a URL-shaped field carrying embedded CR/LF instead of injecting raw breaks', () => {
+        const injected = multilineUrls.probes.filter((path) =>
+          multilineUrlsText.includes(proseValueFor(path, 'multiline')),
+        );
+        expect(injected, 'these paths let CR/LF reach a link destination raw').toEqual([]);
+
+        const missing = multilineUrls.probes.filter(
+          (path) => !multilineUrlsText.includes(escapedFor(path, 'multiline')),
+        );
+        expect(missing, 'these paths render neither raw nor escaped').toEqual([]);
+      });
+
       it('leaves the server-written Markdown scaffolding unescaped', () => {
         // Bold labels and the link wrapper are the server's own syntax, never
         // routed through the escape helper.
@@ -245,6 +270,81 @@ describe('content[] escaping — every tool, every rendered upstream text field'
       });
     });
   }
+
+  it('preserves line breaks in met_list_departments without splitting the bullet list', () => {
+    const text = render(metListDepartments.format!, {
+      departments: [{ departmentId: 11, displayName: 'European\r\n# Paintings' }],
+    });
+    const blocks = markdown
+      .parse(text, {})
+      .filter((t) => t.level === 0 && t.nesting === 1)
+      .map((t) => t.type.replace(/_open$/, ''));
+    expect(blocks).toEqual(['heading', 'bullet_list']);
+    expect(readMarkdownText(text)).toBe('Met Departments\n11 — European\r\n# Paintings');
+  });
+
+  it('preserves line breaks in mirror rows on both list tools without injecting headings', () => {
+    const mirrorRow = {
+      objectID: 2020,
+      title: 'Chest of Drawers\r\n# Heading',
+      objectName: 'Chest of drawers\r\n- Bullet',
+      artistPrefix: 'Attributed to',
+      artistDisplayName: 'John Goddard',
+      objectDate: '1755–85',
+      accessionNumber: '1972.130a, b',
+      creditLine: 'Purchase,\r\n# Credit Heading\r\n- Line 3',
+      GalleryNumber: '753',
+      isPublicDomain: true,
+    };
+    const basePage = {
+      total: 1,
+      objectIDs: [2020],
+      returned: 1,
+      offset: 0,
+      remaining: 0,
+      truncated: false,
+      nextOffset: null,
+      rowsAsOf: '2026-12-21',
+      rows: [mirrorRow],
+    };
+
+    for (const def of [metSearchCollections, metListObjects]) {
+      const text = render(def.format!, basePage);
+      const tokens = markdown.parse(text, {});
+      const blocks = tokens
+        .filter((t) => t.level === 0 && t.nesting === 1)
+        .map((t) => t.type.replace(/_open$/, ''));
+      expect(blocks).toEqual(['paragraph', 'paragraph', 'paragraph', 'bullet_list']);
+      expect(tokens.filter((t) => t.type === 'list_item_open')).toHaveLength(1);
+      const readBack = readMarkdownText(text);
+      expect(readBack).toContain(mirrorRow.title);
+      expect(readBack).toContain(mirrorRow.objectName);
+      expect(readBack).toContain(mirrorRow.creditLine);
+    }
+  });
+});
+
+describe('mirror rows probe coverage', () => {
+  const expectedMirrorPaths = [
+    'rowsAsOf',
+    'rows[].title',
+    'rows[].objectName',
+    'rows[].artistPrefix',
+    'rows[].artistDisplayName',
+    'rows[].objectDate',
+    'rows[].accessionNumber',
+    'rows[].creditLine',
+    'rows[].GalleryNumber',
+  ];
+
+  it.each([
+    ['met_search_collections', metSearchCollections],
+    ['met_list_objects', metListObjects],
+  ])('%s probes rowsAsOf and every string leaf of rows[]', (_name, def) => {
+    expect(synthesize(def.output, 'valid').probes).toEqual(
+      expect.arrayContaining(expectedMirrorPaths),
+    );
+  });
 });
 
 describe('met_get_object probe coverage', () => {
@@ -347,7 +447,7 @@ describe('structuredContent is untouched by the render-boundary escaping', () =>
 
     // The machine surface carries the raw value; only content[] is escaped.
     expect(result.objects[0]?.title).toBe(rawTitle);
-    expect(render(metGetObject.format!, result)).toContain(escapeMarkdown(rawTitle));
+    expect(render(metGetObject.format!, result)).toContain(escapeMarkdownInline(rawTitle));
 
     // URL-shaped fields are validated at the render boundary too, so the raw
     // value must survive on the machine surface whether it parsed or not.

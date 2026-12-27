@@ -15,7 +15,7 @@ import {
   PAGE_MAX_IDS,
   startCallDeadline,
 } from '@/services/met/met-service.js';
-import { escapeMarkdown, isHttpUrl } from '@/utils/markdown.js';
+import { isHttpUrl } from '@/utils/markdown.js';
 
 const ConstituentSchema = z
   .object({
@@ -782,24 +782,37 @@ export const metGetObject = tool('met_get_object', {
     /** Placeholder for an absent value. */
     const orDash = (v: string) => v || '—';
     /**
-     * Upstream catalog prose. Escaped at this boundary so a title, credit line,
-     * or tag carrying Markdown syntax cannot restructure `content[]` or hide
-     * itself from a client that reads only that surface.
+     * Upstream catalog prose. Escaped through `escapeMarkdownInline` so a title,
+     * medium, credit line, or tag preserves embedded line breaks without letting
+     * Markdown syntax restructure `content[]` or hide itself from a client that
+     * reads only that surface.
      */
-    const prose = (v: string) => orDash(escapeMarkdown(v));
+    const prose = (v: string) => orDash(escapeMarkdownInline(v));
     /**
      * A URL-shaped upstream field rendered on its own. Validated rather than
      * escaped — a backslash inside a destination breaks the link — and anything
-     * that is not an http URL is catalog text, so it renders as prose.
+     * that is not a single-line http URL is catalog text, so it renders as prose.
      */
-    const destination = (v: string) => (isHttpUrl(v) ? v : escapeMarkdown(v));
+    const destination = (v: string) => (isHttpUrl(v) ? v : escapeMarkdownInline(v));
     /**
      * The same field inside the server's own `[label](…)` wrapper. A value that
      * cannot be a destination keeps its label and renders as visible text, so
      * `(not assigned)` reads honestly instead of as a dead link.
      */
     const labeledLink = (label: string, v: string) =>
-      isHttpUrl(v) ? `[${label}](${v})` : `${label}: ${escapeMarkdown(v)}`;
+      isHttpUrl(v) ? `[${label}](${v})` : `${label}: ${escapeMarkdownInline(v)}`;
+    const hasLineBreak = (v: string) => /[\r\n]/.test(v);
+    /**
+     * Trim leading and trailing spaces/tabs only, never `\r` or `\n`, so
+     * catalog line breaks on attribution parts survive intact.
+     */
+    const trimHorizontal = (v: string) => {
+      let start = 0;
+      let end = v.length;
+      while (start < end && (v[start] === ' ' || v[start] === '\t')) start++;
+      while (end > start && (v[end - 1] === ' ' || v[end - 1] === '\t')) end--;
+      return v.slice(start, end);
+    };
 
     /**
      * The attribution as the Met writes it: qualifier and name joined by a
@@ -807,31 +820,64 @@ export const metGetObject = tool('met_get_object', {
      * a space otherwise (`(r. 1876–1909)`). The record keeps each part raw.
      */
     const attribution = (obj: (typeof result.objects)[number]) => {
-      const named = [obj.artistPrefix.trim(), obj.artistDisplayName.trim()]
+      const named = [trimHorizontal(obj.artistPrefix), trimHorizontal(obj.artistDisplayName)]
         .filter(Boolean)
         .join(' ');
-      const suffix = obj.artistSuffix.trim();
+      const suffix = trimHorizontal(obj.artistSuffix);
       if (!named || !suffix) return named || suffix;
       return suffix.startsWith(',') ? `${named}${suffix}` : `${named} ${suffix}`;
     };
 
     for (const obj of result.objects) {
-      lines.push(`## ${escapeMarkdown(obj.title) || '(Untitled)'} — Object ${obj.objectID}`);
+      // A line break inside an ATX heading ends the heading early, so multiline
+      // titles move to their own labeled line below `## Object <id>`.
+      if (hasLineBreak(obj.title)) {
+        lines.push(`## Object ${obj.objectID}`);
+        lines.push(`**Title:** ${escapeMarkdownInline(obj.title)}`);
+      } else {
+        lines.push(
+          `## ${escapeMarkdownInline(obj.title) || '(Untitled)'} — Object ${obj.objectID}`,
+        );
+      }
       lines.push(
         `**isPublicDomain:** ${obj.isPublicDomain ? 'Yes (CC0)' : 'No'} | **hasCC0Image:** ${obj.hasCC0Image ? 'Yes' : 'No'} | **isHighlight:** ${obj.isHighlight ? 'Yes' : 'No'} | **isTimelineWork:** ${obj.isTimelineWork ? 'Yes' : 'No'}`,
       );
-      lines.push(
-        `**Artist:** ${prose(attribution(obj))}${obj.artistDisplayBio ? ` (${escapeMarkdown(obj.artistDisplayBio)})` : ''} | **Artist role:** ${prose(obj.artistRole)}`,
-      );
+      const artist = attribution(obj);
+      if (
+        hasLineBreak(artist) ||
+        hasLineBreak(obj.artistDisplayBio) ||
+        hasLineBreak(obj.artistRole)
+      ) {
+        lines.push(`**Artist:** ${prose(artist)}`);
+        if (obj.artistDisplayBio) {
+          lines.push(`**Artist bio:** ${escapeMarkdownInline(obj.artistDisplayBio)}`);
+        }
+        lines.push(`**Artist role:** ${prose(obj.artistRole)}`);
+      } else {
+        lines.push(
+          `**Artist:** ${prose(artist)}${obj.artistDisplayBio ? ` (${escapeMarkdownInline(obj.artistDisplayBio)})` : ''} | **Artist role:** ${prose(obj.artistRole)}`,
+        );
+      }
       lines.push(`**Nationality:** ${prose(obj.artistNationality)}`);
       // One empty bound beside a set one renders as nothing, so the range reads
       // open (`1837–`, `–1890`); the placeholder stands only for no dates at all.
       lines.push(
-        `**Artist dates:** ${obj.artistBeginDate || obj.artistEndDate ? `${escapeMarkdown(obj.artistBeginDate)}–${escapeMarkdown(obj.artistEndDate)}` : '—'}`,
+        `**Artist dates:** ${obj.artistBeginDate || obj.artistEndDate ? `${escapeMarkdownInline(obj.artistBeginDate)}–${escapeMarkdownInline(obj.artistEndDate)}` : '—'}`,
       );
-      lines.push(
-        `**Department:** ${prose(obj.department)} | **departmentId:** ${obj.departmentId ?? '—'} | **Object name:** ${prose(obj.objectName)} | **Classification:** ${prose(obj.classification)}`,
-      );
+      if (
+        hasLineBreak(obj.department) ||
+        hasLineBreak(obj.objectName) ||
+        hasLineBreak(obj.classification)
+      ) {
+        lines.push(`**Department:** ${prose(obj.department)}`);
+        lines.push(`**departmentId:** ${obj.departmentId ?? '—'}`);
+        lines.push(`**Object name:** ${prose(obj.objectName)}`);
+        lines.push(`**Classification:** ${prose(obj.classification)}`);
+      } else {
+        lines.push(
+          `**Department:** ${prose(obj.department)} | **departmentId:** ${obj.departmentId ?? '—'} | **Object name:** ${prose(obj.objectName)} | **Classification:** ${prose(obj.classification)}`,
+        );
+      }
       // A null range means the Met has no machine-readable date — render the
       // human-readable field alone rather than a fabricated or empty span.
       const dateRange =
@@ -840,13 +886,7 @@ export const metGetObject = tool('met_get_object', {
           : '';
       lines.push(`**Date:** ${prose(obj.objectDate)}${dateRange}`);
       lines.push(`**Medium:** ${prose(obj.medium)}`);
-      /**
-       * One line per measured part (`Image:` / `Mount:`), each break a hard
-       * break that keeps the value in the record's paragraph, a later line's
-       * block marker escaped. Every other field collapses its breaks: a hard
-       * break would end the heading or split a `|`-joined line.
-       */
-      lines.push(`**Dimensions:** ${orDash(escapeMarkdownInline(obj.dimensions))}`);
+      lines.push(`**Dimensions:** ${prose(obj.dimensions)}`);
       lines.push(`**Culture:** ${prose(obj.culture)}`);
       lines.push(`**Period:** ${prose(obj.period)}`);
       lines.push(`**Dynasty:** ${prose(obj.dynasty)}`);
@@ -869,10 +909,10 @@ export const metGetObject = tool('met_get_object', {
         ] as const
       )
         .filter(([, value]) => value)
-        .map(([label, value]) => `${label}: ${escapeMarkdown(value)}`)
+        .map(([label, value]) => `${label}: ${escapeMarkdownInline(value)}`)
         .join('; ');
       lines.push(
-        `**Geography:** ${orDash([obj.country, obj.region].filter(Boolean).map(escapeMarkdown).join(', '))}${findspot ? ` (${findspot})` : ''}`,
+        `**Geography:** ${orDash([obj.country, obj.region].filter(Boolean).map(escapeMarkdownInline).join(', '))}${findspot ? ` (${findspot})` : ''}`,
       );
       const measurements = obj.measurements?.length
         ? obj.measurements
@@ -880,17 +920,22 @@ export const metGetObject = tool('met_get_object', {
               const axes = Object.entries(m.elementMeasurements)
                 .map(
                   ([axis, value]) =>
-                    `${escapeMarkdown(axis)} ${value} ${measurementUnits.get(axis) ?? '(unit unknown)'}`,
+                    `${escapeMarkdownInline(axis)} ${value} ${measurementUnits.get(axis) ?? '(unit unknown)'}`,
                 )
                 .join(', ');
-              return `${escapeMarkdown(m.elementName)}${m.elementDescription ? ` (${escapeMarkdown(m.elementDescription)})` : ''}${axes ? `: ${axes}` : ''}`;
+              return `${escapeMarkdownInline(m.elementName)}${m.elementDescription ? ` (${escapeMarkdownInline(m.elementDescription)})` : ''}${axes ? `: ${axes}` : ''}`;
             })
             .join('; ')
         : '—';
       lines.push(`**Measurements:** ${measurements}`);
-      lines.push(
-        `**Accession:** ${prose(obj.accessionNumber)} | **Accession year:** ${prose(obj.accessionYear)}`,
-      );
+      if (hasLineBreak(obj.accessionNumber) || hasLineBreak(obj.accessionYear)) {
+        lines.push(`**Accession:** ${prose(obj.accessionNumber)}`);
+        lines.push(`**Accession year:** ${prose(obj.accessionYear)}`);
+      } else {
+        lines.push(
+          `**Accession:** ${prose(obj.accessionNumber)} | **Accession year:** ${prose(obj.accessionYear)}`,
+        );
+      }
       lines.push(`**Credit:** ${prose(obj.creditLine)}`);
       lines.push(`**Rights:** ${prose(obj.rightsAndReproduction)}`);
       lines.push(`**Metadata date:** ${prose(obj.metadataDate)}`);
@@ -903,13 +948,13 @@ export const metGetObject = tool('met_get_object', {
       );
       lines.push(`**Wikidata:** ${orDash(destination(obj.objectWikidata_URL))}`);
       lines.push(
-        `**Tags:** ${obj.tags?.length ? obj.tags.map((t) => `${escapeMarkdown(t.term)}${t.AAT_URL ? ` ${labeledLink('AAT', t.AAT_URL)}` : ''}${t.Wikidata_URL ? ` ${labeledLink('WD', t.Wikidata_URL)}` : ''}`).join(', ') : '—'}`,
+        `**Tags:** ${obj.tags?.length ? obj.tags.map((t) => `${escapeMarkdownInline(t.term)}${t.AAT_URL ? ` ${labeledLink('AAT', t.AAT_URL)}` : ''}${t.Wikidata_URL ? ` ${labeledLink('WD', t.Wikidata_URL)}` : ''}`).join(', ') : '—'}`,
       );
       const constituents = obj.constituents?.length
         ? obj.constituents
             .map(
               (c) =>
-                `constituentID:${c.constituentID} ${escapeMarkdown(c.name)} (${escapeMarkdown(c.role)}${c.gender ? `, ${escapeMarkdown(c.gender)}` : ''}${c.constituentWikidata_URL ? `, ${labeledLink('WD', c.constituentWikidata_URL)}` : ''}${c.constituentULAN_URL ? `, ${labeledLink('ULAN', c.constituentULAN_URL)}` : ''})`,
+                `constituentID:${c.constituentID} ${escapeMarkdownInline(c.name)} (${escapeMarkdownInline(c.role)}${c.gender ? `, ${escapeMarkdownInline(c.gender)}` : ''}${c.constituentWikidata_URL ? `, ${labeledLink('WD', c.constituentWikidata_URL)}` : ''}${c.constituentULAN_URL ? `, ${labeledLink('ULAN', c.constituentULAN_URL)}` : ''})`,
             )
             .join('; ')
         : '—';

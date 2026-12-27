@@ -206,7 +206,7 @@ describe('a Met API 5xx outage (#33)', () => {
       expect((err as { data: unknown }).data).toEqual({
         reason: 'upstream_unavailable',
         status: 503,
-        retryAfter: '120',
+        retryAfter: 120,
       });
     });
 
@@ -226,7 +226,7 @@ describe('a Met API 5xx outage (#33)', () => {
       expect(error.data).toEqual({
         reason: 'upstream_unavailable',
         status: 503,
-        retryAfter: '120',
+        retryAfter: 120,
         recovery: { hint: OUTAGE_RECOVERY },
       });
       expect(JSON.stringify(result)).not.toContain(PAGE_MARKER);
@@ -359,7 +359,7 @@ describe('a Met API 5xx outage (#33)', () => {
       expect(errorOf(result).data).toEqual({
         reason: 'upstream_unavailable',
         status: 503,
-        retryAfter: '120',
+        retryAfter: 120,
         recovery: { hint: OUTAGE_RECOVERY },
       });
       expect(fetchMock).toHaveBeenCalledTimes(1);

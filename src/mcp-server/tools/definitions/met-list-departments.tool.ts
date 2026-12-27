@@ -5,8 +5,8 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getMetService, startCallDeadline } from '@/services/met/met-service.js';
-import { escapeMarkdown } from '@/utils/markdown.js';
 
 export const metListDepartments = tool('met_list_departments', {
   title: 'List Met Departments',
@@ -79,7 +79,7 @@ export const metListDepartments = tool('met_list_departments', {
   format: (result) => {
     // displayName is upstream text — escaped so it cannot restructure content[].
     const lines = result.departments.map(
-      (d) => `- **${d.departmentId}** — ${escapeMarkdown(d.displayName)}`,
+      (d) => `- **${d.departmentId}** — ${escapeMarkdownInline(d.displayName)}`,
     );
     return [{ type: 'text', text: `## Met Departments\n\n${lines.join('\n')}` }];
   },
