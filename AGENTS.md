@@ -2,9 +2,9 @@
 
 **Server:** met-museum-mcp-server
 **Version:** 0.11.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -66,15 +66,19 @@ export const metSearchCollections = tool('met_search_collections', {
 
 ```ts
 // src/config/server-config.ts — lazy-parsed, separate from framework config
-import { z } from '@cyanheads/mcp-ts-core';
+import { type InputHandlingOptions, z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
+import { validate as isValidCron } from 'node-cron';
 
 const ServerConfigSchema = z.object({
   baseUrl: z.string().url().default('https://collectionapi.metmuseum.org/public/collection'),
-  requestTimeoutMs: z.coerce.number().int().positive().default(10_000),
-  callDeadlineMs: z.coerce.number().int().positive().default(30_000),
+  requestTimeoutMs: z.coerce.number().int().positive().max(MAX_TIMER_DELAY_MS).default(10_000),
+  callDeadlineMs: z.coerce.number().int().positive().max(MAX_TIMER_DELAY_MS).default(30_000),
   batchConcurrency: z.coerce.number().int().min(1).max(20).default(5),
   clampLimits: z.stringbool().default(true),
+  blankFiltersAsUnset: z.stringbool().default(true),
+  mirrorPath: z.string().trim().min(1).optional(),
+  mirrorRefreshCron: z.string().trim().min(1).default('0 15 * * 1').transform(/* cron or off/false/disabled */),
 });
 
 const SCHEMA_DEFAULTS = ServerConfigSchema.parse({});
@@ -86,6 +90,9 @@ export function getServerConfig() {
     callDeadlineMs: 'MET_CALL_DEADLINE_MS',
     batchConcurrency: 'MET_BATCH_CONCURRENCY',
     clampLimits: 'MET_CLAMP_LIMITS',
+    blankFiltersAsUnset: 'MET_BLANK_FILTERS_AS_UNSET',
+    mirrorPath: 'MET_MIRROR_PATH',
+    mirrorRefreshCron: 'MET_MIRROR_REFRESH_CRON',
   });
   return _config;
 }
@@ -94,9 +101,16 @@ export function getServerConfig() {
 export function activeServerConfig() {
   return _config ?? SCHEMA_DEFAULTS;
 }
+
+// Passed to createApp({ input: serverInputOptions }); getter-backed so it reads after setup().
+export const serverInputOptions: InputHandlingOptions = {
+  get blankAsUnset() {
+    return activeServerConfig().blankFiltersAsUnset;
+  },
+};
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`MY_API_KEY`) not the path (`apiKey`). Throws `ConfigurationError`, which the framework prints as a clean startup banner. `setup()` reaches `getServerConfig()` first, through `initMetService()`. An input schema that depends on config reads `activeServerConfig()` from a `.check()` or `.meta()` getter instead (see `src/mcp-server/tools/page-limit.ts`): `tool()` emits input schemas when its module is imported, before `setup()` runs, and a `getServerConfig()` call there would exit on a raw stack trace rather than the banner.
+`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`MY_API_KEY`) not the path (`apiKey`). Throws `ConfigurationError`, which the framework prints as a clean startup banner. `setup()` reaches `getServerConfig()` first, through `initMetService()`. An input schema that depends on config reads `activeServerConfig()` from a `.check()` or `.meta()` getter instead (see `src/mcp-server/tools/page-limit.ts`), and `createApp({ input: serverInputOptions })` reads `blankFiltersAsUnset` through a getter the same way: `tool()` emits input schemas when its module is imported, before `setup()` runs, and a `getServerConfig()` call there would exit on a raw stack trace rather than the banner.
 
 For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 
@@ -120,7 +134,7 @@ await createApp({
 
 `sessionMode` declares the HTTP session posture in `src/` instead of leaving it to a deployment's `MCP_SESSION_MODE`, which still wins whenever it carries a meaningful value (an empty string and an unsubstituted `${…}` placeholder read as unset and fall through to the option). This server declares `'stateless'`: no tool calls `ctx.requestInput`, so it needs no session store. Add `require: 'stateful'` if a tool ever asks the caller for input mid-handler: startup then fails with a `ConfigurationError` rather than serving a mode in which a 2025-era client can never answer the prompt. Stdio is never refused.
 
-`teardown(core)` is the `setup()` counterpart — release a watcher, socket, or non-`unref()`'d timer there. It runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling). The Met service holds no such handle, so this server sets none.
+`teardown(core)` is the `setup()` counterpart — release a watcher, socket, or non-`unref()`'d timer there. It runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling). `src/index.ts` wires `teardown()` to `closeMetMirrorService()`, which stops any scheduled HTTP refresh job, terminates an active refresh worker, and closes SQLite.
 
 ---
 
@@ -186,16 +200,22 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 src/
   index.ts                              # createApp() entry point
   config/
-    server-config.ts                    # Server-specific env vars (Zod schema)
+    server-config.ts                    # Server-specific env vars (Zod schema) & serverInputOptions
   services/
     met/
+      csv-stream.ts                     # Streaming RFC 4180 CSV parser for the Open Access export
+      image-url.ts                      # Pinned Met image origin check
+      met-mirror-service.ts             # Opt-in SQLite mirror of the Met Open Access CSV
       met-service.ts                    # Met Collection API client (init/accessor pattern)
+      mirror-refresh-worker.ts          # Compiled child-process worker for HTTP mirror refreshes
       types.ts                          # Domain types
   mcp-server/
     resources/
       definitions/
         met-open-explorer-ui.app-resource.ts  # ui://met-open-explorer/app.html
     tools/
+      blank-filters.ts                  # Shared blank optional filter normalization (MET_BLANK_FILTERS_AS_UNSET)
+      mirror-rows.ts                    # Shared mirror rows output schema, notice, and formatter
       page-limit.ts                     # Shared limit input + clamp (MET_CLAMP_LIMITS)
       definitions/
         met-list-departments.tool.ts    # met_list_departments
@@ -204,9 +224,12 @@ src/
         met-get-object.tool.ts          # met_get_object
         met-open-explorer.app-tool.ts   # met_open_explorer
   utils/
-    markdown.ts                         # content[] escaping and link-destination checks
-    html-entities.ts                    # HTML entity decoding for upstream text
-scripts/explorer/                       # Gallery bundled into dist/explorer.html at build time
+    markdown.ts                         # isHttpUrl link-destination checks for content[]
+    html-entities.ts                    # HTML entity decoding and exact <i>/<em> tag stripping
+scripts/
+  _mirror-context.ts                    # Shared CLI bootstrap for mirror:* scripts
+  met-mirror-{init,refresh,verify}.ts   # Local Open Access CSV mirror lifecycle scripts
+  explorer/                             # Gallery bundled into dist/explorer.html at build time
 skills/
   met-museum-guide/SKILL.md             # Published skill, served via createApp({ skills })
 ```
@@ -297,12 +320,15 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
 | `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
+| `bun run mirror:init` | Initialize the opt-in local SQLite Open Access CSV mirror (`MET_MIRROR_PATH` required) |
+| `bun run mirror:refresh` | Refresh the local Open Access CSV mirror (skips download if the LFS `oid` is unchanged; exits 0 when `sync_locked`) |
+| `bun run mirror:verify` | Verify readiness, row count, `rowsAsOf`, and SQLite integrity without creating an empty database file |
 | `bun run start:stdio` | Production mode (stdio) |
 | `bun run start:http` | Production mode (HTTP) |
 | `bun run changelog:build` | Regenerate `CHANGELOG.md` from `changelog/*.md` |
@@ -372,7 +398,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch

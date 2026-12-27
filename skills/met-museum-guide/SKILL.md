@@ -4,7 +4,7 @@ description: Gates for the met_* tools, the Metropolitan Museum of Art collectio
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -16,6 +16,7 @@ Object records and the CC0 images of public-domain works from The Metropolitan M
 ### Fetch only the records the answer needs
 
 - A search or list total, with its object IDs, answers how many and which. Fetch records only when the answer turns on a per-record field (CC0 status, attribution, exact dates), and say whether each figure counts every match or only the records you read.
+- When `met_search_collections` or `met_list_objects` returns `rows` and `rowsAsOf` (a local Open Access CSV mirror is configured), read `title`, `objectName`, `artistPrefix`, `artistDisplayName`, `objectDate`, `accessionNumber`, `creditLine`, `GalleryNumber`, and `isPublicDomain` from `rows` without spending `met_get_object` calls. Asian Art works often carry `title: null` in the export (use `objectName` or fetch the record), and any ID missing from the export (reported in `notice`) or needing images, measurements, constituents, or tags still comes from `met_get_object`.
 - One met_get_object call fetches up to 20 records, so a full 500-ID page is 25 calls and 500 Met requests. Before starting one, narrow the search or fetch a sample, and tell the user which you did.
 - The one-call-at-a-time rule in the server instructions covers searches too: a breakdown by department is 19 searches, sent one after another.
 

@@ -1,6 +1,6 @@
 # met-museum-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 17:44:53
+Generated on: 2026-12-27 18:52:11
 
 ```text
 met-museum-mcp-server/
@@ -134,6 +134,7 @@ met-museum-mcp-server/
 │   │   ├── sandbox.ts
 │   │   ├── view.html
 │   │   └── view.ts
+│   ├── _mirror-context.ts
 │   ├── build-changelog.ts
 │   ├── build.ts
 │   ├── check-dependency-specifiers.ts
@@ -148,7 +149,9 @@ met-museum-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
+│   ├── met-mirror-init.ts
+│   ├── met-mirror-refresh.ts
+│   ├── met-mirror-verify.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -170,11 +173,16 @@ met-museum-mcp-server/
 │   │       │   ├── met-list-objects.tool.ts
 │   │       │   ├── met-open-explorer.app-tool.ts
 │   │       │   └── met-search-collections.tool.ts
+│   │       ├── blank-filters.ts
+│   │       ├── mirror-rows.ts
 │   │       └── page-limit.ts
 │   ├── services/
 │   │   └── met/
+│   │       ├── csv-stream.ts
 │   │       ├── image-url.ts
+│   │       ├── met-mirror-service.ts
 │   │       ├── met-service.ts
+│   │       ├── mirror-refresh-worker.ts
 │   │       └── types.ts
 │   ├── utils/
 │   │   ├── html-entities.ts
@@ -195,6 +203,8 @@ met-museum-mcp-server/
 │   │   └── bundle-agent-docs.test.ts
 │   ├── services/
 │   │   └── met/
+│   │       ├── csv-stream.test.ts
+│   │       ├── met-mirror-service.test.ts
 │   │       ├── met-service-base-url.test.ts
 │   │       ├── met-service-combined-departments.test.ts
 │   │       ├── met-service-deadline.test.ts
@@ -204,11 +214,13 @@ met-museum-mcp-server/
 │   │       ├── met-service-upstream-unavailable.test.ts
 │   │       └── met-service.test.ts
 │   ├── tools/
+│   │   ├── blank-filters.test.ts
 │   │   ├── met-get-object.tool.test.ts
 │   │   ├── met-list-departments.tool.test.ts
 │   │   ├── met-list-objects.tool.test.ts
 │   │   ├── met-open-explorer.app-tool.test.ts
 │   │   ├── met-search-collections.tool.test.ts
+│   │   ├── mirror-rows.test.ts
 │   │   ├── page-limit.test.ts
 │   │   └── tools-list-limit.test.ts
 │   ├── utils/

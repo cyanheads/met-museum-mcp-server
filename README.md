@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.11.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/met-museum-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/met-museum-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/met-museum-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.11.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/met-museum-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/met-museum-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/met-museum-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -63,13 +63,15 @@ The Metropolitan Museum of Art's collection of 500,000+ works spanning 5,000 yea
 - For an accession lookup, use the full number including part letters, such as `17.87.3a, b`. A base number can put nearby works first. Retry with a known suffix or compare `accessionNumber` on candidates from `met_get_object`.
 - Search checks the year pair and its order, then clamps each bound to −2,147,483,648 through 2,147,483,647. The `notice` lists each adjustment and `effectiveQuery` shows the years sent to the Met.
 - Up to 500 IDs per page (default 20), paged by `offset` / `nextOffset` through the first 10,000 matches; `total` reports the full count. `departmentId` 7 (The Cloisters) and 17 (Medieval Art) share one result set at the Met, so a page can hold fewer than `limit` IDs, which a `notice` flags
-- Zero matches is a result with a `notice`, not an error; every result echoes the applied query as `effectiveQuery`. Typed errors: `invalid_date_range`, `invalid_filter` (a blank `q`, `medium`, or `geoLocation`), `invalid_department`, `upstream_blocked`, `upstream_unavailable`, `upstream_rate_limited`, `retry_deadline_exceeded`
+- When a local Open Access CSV mirror is configured (`MET_MIRROR_PATH`), `rows` and `rowsAsOf` accompany returned `objectIDs` with zero extra Met API requests; any ID missing from the export is reported in `notice`
+- Zero matches is a result with a `notice`, not an error; every result echoes the applied query as `effectiveQuery`. Typed errors: `invalid_date_range`, `invalid_filter` (whitespace-only `q`, `medium`, or `geoLocation` is always rejected; form blanks `""`, `[]`, and `[""]` normalize to unset under default `MET_BLANK_FILTERS_AS_UNSET=true` and reject when `false`), `invalid_department`, `upstream_blocked`, `upstream_unavailable`, `upstream_rate_limited`, `retry_deadline_exceeded`
 
 ---
 
 ### `met_list_objects` <sub>tool</sub>
 
-- Filters `departmentId` (from `met_list_departments`) and `updatedSince` (`YYYY-MM-DD`, records created or revised on or after that day), alone or together; with neither, the whole collection (over 500,000 IDs). Up to 500 IDs per page (default 20) in ascending order, paged by `offset` / `nextOffset` with no depth limit
+- Filters `departmentId` (from `met_list_departments`) and `updatedSince` (`YYYY-MM-DD`, records created or revised on or after that day; `""` follows `MET_BLANK_FILTERS_AS_UNSET`), alone or together; with neither, the whole collection (over 500,000 IDs). Up to 500 IDs per page (default 20) in ascending order, paged by `offset` / `nextOffset` with no depth limit
+- When a local Open Access CSV mirror is configured (`MET_MIRROR_PATH`), `rows` and `rowsAsOf` accompany returned `objectIDs` with zero extra Met API requests; any ID missing from the export is reported in `notice`
 - An empty list is a result with a `notice`, not an error; every result echoes the applied filters as `effectiveQuery`. Typed errors: `invalid_department`, `invalid_date` (an impossible date such as `2026-02-30`), `upstream_blocked`, `upstream_unavailable`, `upstream_rate_limited`, `retry_deadline_exceeded`
 - Lists are cached for up to an hour, so a record revised in the last hour may not appear yet
 
@@ -82,12 +84,13 @@ The Metropolitan Museum of Art's collection of 500,000+ works spanning 5,000 yea
 - Non-public-domain objects (`isPublicDomain` / `hasCC0Image`) return empty `primaryImage`, `primaryImageSmall`, and `additionalImages`. `includeImages: true` attaches the CC0 image (about 600 px) of the first 3 records that have one as image content in `content[]` only, with each record's outcome in `images[]`
 - Attachments can follow one redirect within the two Met image origins listed below. A failed image leaves the record available.
 - `measurements[].elementMeasurements` keeps numeric values. Text labels known spatial measurements in cm and `Weight` in kg. Unrecognized axes keep their values with the label “unit unknown”.
+- Catalog prose preserves embedded line breaks across both surfaces, decodes XML, HTML Latin-1 letter, and numeric character references, and strips exact `<i>`/`<em>` tags.
 
 ---
 
 ### `met_open_explorer` <sub>tool</sub>
 
-- Omit all inputs to browse the collection or pass just `departmentId` to browse a department. Supply `q` or any other search filter to search. Filters alone use `q: "*"`.
+- Omit all inputs to browse the collection or pass just `departmentId` to browse a department. Supply `q` or any other search filter to search. Filters alone use `q: "*"`. Under default `MET_BLANK_FILTERS_AS_UNSET=true`, form-blank optional fields (`""`, `[]`, `[""]`) normalize to unset, so an all-blank or `departmentId`-only form browses via `met_list_objects`.
 - The tool returns the starting tool and its arguments as `tool` and `seed`. On a text-only host, call that tool with the seed, then pass the returned IDs to `met_get_object`.
 
 ---
@@ -201,7 +204,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 - No API key required — the Met Collection API is public and unauthenticated.
 
 ### Installation
@@ -249,10 +252,29 @@ All configuration is validated at startup via Zod schemas in `src/config/server-
 | `MET_BASE_URL` | Met Collection API root; override for local stubs | `https://collectionapi.metmuseum.org/public/collection` |
 | `MET_REQUEST_TIMEOUT_MS` | Per-request HTTP timeout in milliseconds | `10000` |
 | `MET_CALL_DEADLINE_MS` | Time budget in milliseconds for one tool call, retries included; exceeding it fails with `retry_deadline_exceeded` | `30000` |
-| `MET_BATCH_CONCURRENCY` | Max parallel fetches in `met_get_object` | `5` |
+| `MET_BATCH_CONCURRENCY` | Max parallel fetches in `met_get_object` (1–20) | `5` |
 | `MET_CLAMP_LIMITS` | Read a `limit` above 500 on `met_search_collections` and `met_list_objects` as a 500-ID page, with a notice, instead of rejecting it; `false` makes 500 the schema maximum | `true` |
+| `MET_BLANK_FILTERS_AS_UNSET` | Read form-submitted blank optional filters (`""`, `[]`, `[""]`) as unset on read-only tools instead of rejecting them; `false` rejects blank optional filters. Whitespace-only values are always rejected. | `true` |
+| `MET_MIRROR_PATH` | Filesystem path to the opt-in local SQLite mirror of the Met Open Access CSV; unset disables the mirror and opens no SQLite file | unset (disabled) |
+| `MET_MIRROR_REFRESH_CRON` | Cron expression for weekly background refreshes in HTTP mode when `MET_MIRROR_PATH` is set (ignored on stdio); set to `off`, `false`, or `disabled` to disable scheduled refresh | `0 15 * * 1` |
 
 See [`.env.example`](./.env.example) for the full list of optional overrides.
+
+### Local Open Access CSV mirror
+
+Set `MET_MIRROR_PATH` to enable an opt-in local SQLite mirror of the Met's [Open Access CSV](https://github.com/metmuseum/openaccess) (CC0, The Metropolitan Museum of Art). When initialized, `met_search_collections` and `met_list_objects` attach normalized summary `rows` and the export commit date (`rowsAsOf`) for every returned ID present in the export with zero extra Met API requests.
+
+During ingest, the mirror modifies source text from the CSV as follows: decodes XML, HTML Latin-1 letter, and numeric character references; removes exact `<i>`/`<em>` tags; extracts the lead artist slot before `|` for `artistPrefix` and `artistDisplayName`; maps blank titles (common on Asian Art works) to `null`; and normalizes CRLF/CR breaks and trims trailing newlines.
+
+Initialize, refresh, and verify the mirror from a local repository checkout or inside the Docker image (a bare `npx` install ships no `@/*` path mapping for these `.ts` scripts):
+
+```sh
+MET_MIRROR_PATH=./data/met-mirror.sqlite bun run mirror:init
+MET_MIRROR_PATH=./data/met-mirror.sqlite bun run mirror:refresh
+MET_MIRROR_PATH=./data/met-mirror.sqlite bun run mirror:verify
+```
+
+In HTTP mode, when `MET_MIRROR_PATH` is set and `MET_MIRROR_REFRESH_CRON` is active, the server runs weekly refreshes in a separate child process so SQLite writes never block tool requests or `/healthz`. Hosted and default deployments leave `MET_MIRROR_PATH` unset.
 
 ### Usage reports
 
@@ -301,7 +323,7 @@ The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
 | `src/mcp-server/tools` | Department, search, list, object and explorer tools. |
 | `src/mcp-server/resources` | Gallery UI resource. |
-| `src/services/met` | Met Collection API client — HTTP, call deadline, response normalization, cached object-ID lists. |
+| `src/services/met` | Met Collection API client — HTTP, call deadline, response normalization, cached object-ID lists — and the opt-in Open Access CSV SQLite mirror. |
 | `tests/` | Unit and integration tests mirroring `src/`. |
 
 ## Development guide
@@ -324,7 +346,7 @@ bun run test
 
 ## Data attribution
 
-Data from [The Metropolitan Museum of Art Collection API](https://metmuseum.github.io/) (CC0).
+Data from [The Metropolitan Museum of Art Collection API](https://metmuseum.github.io/) and (when the local mirror is enabled) [The Metropolitan Museum of Art Open Access CSV](https://github.com/metmuseum/openaccess) (CC0).
 
 ## License
 
