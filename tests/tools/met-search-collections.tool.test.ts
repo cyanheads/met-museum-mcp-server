@@ -3,11 +3,20 @@
  * @module tests/tools/met-search-collections.tool.test
  */
 
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { z } from 'zod';
 import { metSearchCollections } from '@/mcp-server/tools/definitions/met-search-collections.tool.js';
+import {
+  closeMetMirrorService,
+  initMetMirrorService,
+  type MetMirrorRow,
+} from '@/services/met/met-mirror-service.js';
 import { readMarkdownText } from '../helpers/read-markdown-text.js';
 
 const mockSearch = vi.fn();
@@ -892,9 +901,9 @@ describe('metSearchCollections', () => {
     ).not.toThrow();
   });
 
-  // --- #13: blank filter values are rejected in the handler ---
-  // The Met search ignores a blank parameter, silently widening the search, so
-  // there is no safe blank to forward.
+  // --- #13, #72: whitespace-only filters are always rejected in the handler ---
+  // Form-submitted blanks ("", [], [""]) normalize to unset by default (#72) and
+  // restore the #13 rejections under MET_BLANK_FILTERS_AS_UNSET=false (tested below).
 
   const expectInvalidFilter = async (
     args: z.input<typeof metSearchCollections.input>,
@@ -918,21 +927,14 @@ describe('metSearchCollections', () => {
     await expectInvalidFilter({ q: '   ', limit: 3 }, 'q');
   });
 
-  it('rejects a blank medium with invalid_filter naming the field', async () => {
-    await expectInvalidFilter({ q: 'sunflower', medium: '', limit: 3 }, 'medium');
-  });
-
   it('rejects a whitespace-only medium with invalid_filter', async () => {
     await expectInvalidFilter({ q: 'sunflower', medium: '   ', limit: 3 }, 'medium');
   });
 
-  it.each([
-    ['blank', ''],
-    ['whitespace-only', '   '],
-  ])('asks a %s medium for an object type, not a classification (#61)', async (_label, medium) => {
+  it('asks a whitespace-only medium for an object type, not a classification (#61)', async () => {
     const message =
       'medium is blank — supply an object type such as "Paintings", or omit the filter.';
-    const result = await runToolContract(metSearchCollections, { q: 'sunflower', medium });
+    const result = await runToolContract(metSearchCollections, { q: 'sunflower', medium: '   ' });
 
     expect(result.isError).toBe(true);
     expect((result.structuredContent as { error: { message: string } }).error.message).toBe(
@@ -943,12 +945,8 @@ describe('metSearchCollections', () => {
     expect(text).not.toContain('classification');
   });
 
-  it('rejects an empty geoLocation array with invalid_filter', async () => {
-    await expectInvalidFilter({ q: 'sunflower', geoLocation: [], limit: 3 }, 'geoLocation');
-  });
-
-  it('rejects a geoLocation array whose only element is blank', async () => {
-    await expectInvalidFilter({ q: 'sunflower', geoLocation: [''], limit: 3 }, 'geoLocation');
+  it('rejects a geoLocation array whose only element is whitespace-only', async () => {
+    await expectInvalidFilter({ q: 'sunflower', geoLocation: ['   '], limit: 3 }, 'geoLocation');
   });
 
   it('rejects a geoLocation array mixing a valid element with a blank one at the schema', () => {
@@ -1621,6 +1619,587 @@ describe('metSearchCollections', () => {
       expect(structured.effectiveQuery).toBe('q="zzznomatch"');
       expect(textOf(result)).toContain('> The keyword "zzznomatch" matches no object');
       expect(textOf(result)).not.toContain('no_results');
+    });
+  });
+
+  // --- #72: MET_BLANK_FILTERS_AS_UNSET handles form-submitted blanks ---
+
+  describe('MET_BLANK_FILTERS_AS_UNSET (#72)', () => {
+    interface CounterAdd {
+      attributes: unknown;
+      name: string;
+      value: number;
+    }
+
+    const hitPage = {
+      total: 2,
+      objectIDs: [101, 102],
+      returned: 2,
+      truncated: false,
+      remaining: 0,
+      nextOffset: null,
+      offset: 0,
+    };
+
+    async function loadTool(blankFiltersAsUnset?: string) {
+      vi.resetModules();
+      if (blankFiltersAsUnset !== undefined) {
+        vi.stubEnv('MET_BLANK_FILTERS_AS_UNSET', blankFiltersAsUnset);
+      }
+      const added: CounterAdd[] = [];
+      vi.doMock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
+        ...(await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>()),
+        createCounter: (name: string) => ({
+          add: (value: number, attributes: unknown) => added.push({ name, value, attributes }),
+        }),
+      }));
+      const { getServerConfig, serverInputOptions } = await import('@/config/server-config.js');
+      const { metSearchCollections: tool } = await import(
+        '@/mcp-server/tools/definitions/met-search-collections.tool.js'
+      );
+      getServerConfig();
+      return {
+        added,
+        tool,
+        call: (args: Record<string, unknown>) =>
+          runToolContract(tool, args as unknown as z.input<typeof tool.input>, {
+            input: serverInputOptions,
+          }),
+      };
+    }
+
+    afterEach(() => {
+      vi.doUnmock('@cyanheads/mcp-ts-core/utils');
+      vi.unstubAllEnvs();
+    });
+
+    it.each([
+      ['medium: ""', { q: 'armor', medium: '' }],
+      ['geoLocation: []', { q: 'armor', geoLocation: [] }],
+      ['geoLocation: [""]', { q: 'armor', geoLocation: [''] }],
+      ['alias query with blank medium', { query: 'armor', medium: '' }],
+      [
+        'combined blanks with real departmentId',
+        { q: 'armor', medium: '', geoLocation: [''], matchField: '', departmentId: 4 },
+      ],
+    ])(
+      'by default normalizes %s to unset, omits from search and echo, and counts met.filter.blank_unset',
+      async (_label, args) => {
+        mockSearch.mockResolvedValue(hitPage);
+        const { added, call } = await loadTool();
+
+        const result = await call(args);
+        const structured = structuredOf(result);
+        const expectedEcho = 'departmentId' in args ? 'q="armor", departmentId=4' : 'q="armor"';
+        expect(structured.effectiveQuery).toBe(expectedEcho);
+        expect(readMarkdownText(contentText(result))).toContain(`Query: ${expectedEcho}`);
+        expect(mockSearch).toHaveBeenCalledWith(
+          expect.objectContaining({
+            q: 'armor',
+            medium: undefined,
+            geoLocation: undefined,
+            matchField: undefined,
+          }),
+          expect.anything(),
+          aDeadline(),
+        );
+        expect(added).toEqual([
+          {
+            name: 'met.filter.blank_unset',
+            value: 1,
+            attributes: { 'mcp.tool.name': 'met_search_collections' },
+          },
+        ]);
+      },
+    );
+
+    it('lets framework blank_as_absent omit matchField: "" and geoLocation: "" without incrementing met.filter.blank_unset', async () => {
+      mockSearch.mockResolvedValue(hitPage);
+      const { added, call } = await loadTool();
+
+      const result = await call({ q: 'armor', matchField: '', geoLocation: '' });
+      expect(structuredOf(result).effectiveQuery).toBe('q="armor"');
+      expect(mockSearch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          q: 'armor',
+          matchField: undefined,
+          geoLocation: undefined,
+        }),
+        expect.anything(),
+        aDeadline(),
+      );
+      expect(added).toEqual([]);
+    });
+
+    it('omits normalized blanks from zero-match notices so they never trigger keyword count or filter blame', async () => {
+      mockSearch.mockResolvedValue(emptyPage);
+      const { call } = await loadTool();
+
+      const result = await call({ q: 'zzznomatch', medium: '', geoLocation: [''], matchField: '' });
+      const structured = structuredOf(result);
+      expect(structured.effectiveQuery).toBe('q="zzznomatch"');
+      expect(structured.notice).toBe(
+        'The keyword "zzznomatch" matches no object in the collection. Try a different, broader, or differently spelled keyword.',
+      );
+      expect(mockCountKeywordMatches).not.toHaveBeenCalled();
+    });
+
+    it('does not count met.filter.blank_unset when earlier validation rejects the call', async () => {
+      const { added, call } = await loadTool();
+
+      for (const args of [
+        { q: 'armor', medium: '', dateBegin: 1800 },
+        { q: '   ', medium: '' },
+        { q: 'armor', medium: '', geoLocation: ['   '] },
+        { q: 'armor', medium: '', departmentId: 999 },
+      ]) {
+        const result = await call(args);
+        expect(result.isError).toBe(true);
+      }
+      expect(added).toEqual([]);
+      expect(mockSearch).not.toHaveBeenCalled();
+    });
+
+    it('with MET_BLANK_FILTERS_AS_UNSET=false restores #13 invalid_filter and schema rejections', async () => {
+      const { added, call } = await loadTool('false');
+
+      for (const [args, messagePart] of [
+        [
+          { q: 'armor', medium: '' },
+          'medium is blank — supply an object type such as "Paintings", or omit the filter.',
+        ],
+        [
+          { q: 'armor', geoLocation: [] },
+          'geoLocation is an empty array — supply at least one location, or omit the filter.',
+        ],
+        [
+          { q: 'armor', geoLocation: [''] },
+          'geoLocation contains a blank entry — every value must be a non-blank location name.',
+        ],
+      ] as const) {
+        const result = await call(args);
+        expect(result.isError).toBe(true);
+        const err = (
+          result.structuredContent as {
+            error: { code: number; message: string; data: { reason: string } };
+          }
+        ).error;
+        expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(err.data.reason).toBe('invalid_filter');
+        expect(err.message).toBe(messagePart);
+        const text = contentText(result);
+        expect(text).toContain(messagePart);
+        expect(text).not.toContain('classification');
+      }
+
+      for (const args of [
+        { q: 'armor', matchField: '' },
+        { q: 'armor', geoLocation: '' },
+      ]) {
+        const result = await call(args);
+        expect(result.isError).toBe(true);
+        expect((result.structuredContent as { error: { code: number } }).error.code).toBe(
+          JsonRpcErrorCode.InvalidParams,
+        );
+      }
+      expect(added).toEqual([]);
+      expect(mockSearch).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, 'false'] as const)(
+      'MET_BLANK_FILTERS_AS_UNSET=%s preserves required q, whitespace, multi-location, unknown matchField rejections, and string_as_array/string_as_option repairs',
+      async (env) => {
+        mockSearch.mockResolvedValue(hitPage);
+        const { call } = await loadTool(env);
+
+        for (const args of [
+          { q: '' },
+          { query: '' },
+          { keyword: '' },
+          { q: '   ' },
+          { q: 'armor', medium: '   ' },
+          { q: 'armor', geoLocation: ['   '] },
+          { q: 'armor', geoLocation: ['France', ''] },
+          { q: 'armor', geoLocation: ['France', 'Egypt'] },
+          { q: 'armor', matchField: 'subject' },
+        ]) {
+          const result = await call(args);
+          expect(result.isError, JSON.stringify(args)).toBe(true);
+        }
+        expect(mockSearch).not.toHaveBeenCalled();
+
+        const repaired = await call({
+          q: 'armor',
+          geoLocation: 'France',
+          matchField: 'Title',
+        });
+        expect(structuredOf(repaired).effectiveQuery).toBe(
+          'q="armor", matchField="title", geoLocation=["France"]',
+        );
+        expect(mockSearch).toHaveBeenCalledWith(
+          expect.objectContaining({
+            q: 'armor',
+            matchField: 'title',
+            geoLocation: ['France'],
+          }),
+          expect.anything(),
+          aDeadline(),
+        );
+      },
+    );
+
+    it('keeps tools/list inputSchema byte-identical across both modes', async () => {
+      const { tool: enabledTool } = await loadTool();
+      const { tool: disabledTool } = await loadTool('false');
+      const toSchema = (t: typeof enabledTool) =>
+        JSON.stringify(t.input['~standard'].jsonSchema.input({ target: 'draft-2020-12' }));
+      expect(toSchema(enabledTool)).toBe(toSchema(disabledTool));
+    });
+  });
+
+  // --- #71: opt-in local Open Access CSV mirror rows ---
+
+  describe('local Open Access mirror rows (#71)', () => {
+    /** Verbatim 11-row Met Open Access CSV fixture (UTF-8 BOM + CRLF + quoted CRLF). */
+    const REPRO_SAMPLE_CSV = Buffer.from(
+      `\uFEFF${[
+        'Object Number,Is Highlight,Is Timeline Work,Is Public Domain,Object ID,Gallery Number,Department,AccessionYear,Object Name,Title,Culture,Period,Dynasty,Reign,Portfolio,Constituent ID,Artist Role,Artist Prefix,Artist Display Name,Artist Display Bio,Artist Suffix,Artist Alpha Sort,Artist Nationality,Artist Begin Date,Artist End Date,Artist Gender,Artist ULAN URL,Artist Wikidata URL,Object Date,Object Begin Date,Object End Date,Medium,Dimensions,Credit Line,Geography Type,City,State,County,Country,Region,Subregion,Locale,Locus,Excavation,River,Classification,Rights and Reproduction,Link Resource,Object Wikidata URL,Metadata Date,Repository,Tags,Tags AAT URL,Tags Wikidata URL',
+        '1979.486.1,False,False,False,1,,The American Wing,1979,Coin,One-dollar Liberty Head Coin,,,,,,16429,Maker," ",James Barton Longacre,"American, Delaware County, Pennsylvania 1794–1869 Philadelphia, Pennsylvania"," ","Longacre, James Barton",American,1794      ,1869      ,,http://vocab.getty.edu/page/ulan/500011409,https://www.wikidata.org/wiki/Q3806459,1853,1853,1853,Gold,Dimensions unavailable,"Gift of Heinz L. Stoppelmann, 1979",,,,,,,,,,,,,,http://www.metmuseum.org/art/collection/search/1,,8/14/2024 4:52:51 AM,"Metropolitan Museum of Art, New York, NY",,,',
+        '"1972.130a, b",False,False,True,2020,753,The American Wing,1972,Chest of drawers,Chest of Drawers,American,,,,,136,Maker,Attributed to,John Goddard,1723/1724–1785," ","Goddard, John",American,1723      ,1785      ,,http://vocab.getty.edu/page/ulan/500008584,https://www.wikidata.org/wiki/Q62607058,1755–85,1755,1785,"Mahogany, white pine, chestnut",34 3/4 x 36 3/4 x 21 1/2 in. (88.3 x 93.3 x 54.6 cm),"Purchase, Emily Crane Chadbourne Bequest,',
+        'Gifts of Mrs. J. Amory Haskell and Mrs. Russell',
+        'Sage, by exchange, and The Sylmaris Collection,',
+        'Gift of George Coe Graves, by exchange, 1972",Made in,Newport,,,United States,,,,,,,,,http://www.metmuseum.org/art/collection/search/2020,https://www.wikidata.org/wiki/Q116371818,11/21/2025 10:05:27 AM,"Metropolitan Museum of Art, New York, NY",,,',
+        '"39.65.54a, b",False,True,False,11492,765,The American Wing,1939,Sculpture,A Chief of the Multnomah Tribe,American,,,,,1620874361,Artist|Founder," |Cast by",Hermon Atkins MacNeil|Roman Bronze Works,"American, Everett, Massachusetts 1866–1947 Queens, New York| "," | ","MacNeil, Hermon Atkins|Roman Bronze Works",American| ,1866      |          ,1947      |          ,|,http://vocab.getty.edu/page/ulan/500027891|,https://www.wikidata.org/wiki/Q610214|,1903; cast ca.1907,1903,1907,Bronze,37 x 10 x 10 1/4 in. (94 x 25.4 x 26 cm),"Bequest of Jacob Ruppert, 1939",,,,,,,,,,,,,,http://www.metmuseum.org/art/collection/search/11492,https://www.wikidata.org/wiki/Q83559781,1/14/2026 4:51:02 AM,"Metropolitan Museum of Art, New York, NY",Bow and Arrow|Men," |http://vocab.getty.edu/page/aat/300025928",https://www.wikidata.org/wiki/Q19827042|https://www.wikidata.org/wiki/Q8441',
+        '91.1.800,False,False,True,21814,,Arms and Armor,1891,Sword guard (Tsuba),Sword guard (&lt;i&gt;Tsuba&lt;/i&gt;) Depicting Bodhidharma (達磨図鐔),Japanese,,,,,,,,,,,,,,,,,,18th century,1701,1800,"Iron, gold, silver",D. 3 1/4 in. (8.3 cm); thickness 9/16 in. (1.4 cm); Wt. 8.9 oz. (252.3 g),"Edward C. Moore Collection, Bequest of Edward C. Moore, 1891",,,,,,,,,,,,Sword Furniture-Tsuba,,http://www.metmuseum.org/art/collection/search/21814,,10/6/2025 4:51:04 AM,"Metropolitan Museum of Art, New York, NY",Men,http://vocab.getty.edu/page/aat/300025928,https://www.wikidata.org/wiki/Q8441',
+        '"14.40.559a, b",False,False,True,41318,,Asian Art,1914,Snuff bottle,,China,"Qing dynasty (1644–1911), Daoguang mark and period (1821–50)",,,,,,,,,,,,,,,,,,1821,1850,"Porcelain with overglazed enamel colors, ivory stopper",H. 2 1/2 in. (6.4 cm),"Bequest of Benjamin Altman, 1913",,,,,,,,,,,,Snuff Bottles,,http://www.metmuseum.org/art/collection/search/41318,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Ducks|Lotuses,http://vocab.getty.edu/page/aat/300250047|http://vocab.getty.edu/page/aat/300375570,https://www.wikidata.org/wiki/Q3736439|https://www.wikidata.org/wiki/Q3645698',
+        '53.60.14,False,False,True,70993,,Asian Art,1953,Rank badge,흉배 _조선|胸背  朝鮮|Civil-Official Hyungbae (Rank Badge),Korea,Joseon dynasty (1392–1910),,,,,,,,,,,,,,,,,late 19th century,1867,1899,Silk embroidery on silk damask,8 1/2 x 8 in. (21.59 x 20.32 cm),"Seymour Fund, 1953",,,,,,,,,,,,Textiles-Embroidered,,http://www.metmuseum.org/art/collection/search/70993,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Cranes,http://vocab.getty.edu/page/aat/300254555,https://www.wikidata.org/wiki/Q25365',
+        '14.40.675,True,True,True,192716,604,European Sculpture and Decorative Arts,1914,Relief,Madonna and Child with Angels,"Italian, Florence",,,,,16505,Artist," ",Antonio Rossellino,"Italian, Settignano 1427–ca. 1479 Florence"," ","Rossellino, Antonio",Italian,1427      ,1479      ,,http://vocab.getty.edu/page/ulan/500002855,https://www.wikidata.org/wiki/Q256079,ca. 1455–60,1450,1465,Marble with gilt details on halo and dress,"Overall (confirmed): H. 28 7/8 x W. 21 1/8 in., 90lb. (73.3 x 53.7 cm, 40.8237kg);',
+        'Framed: H. 55 5/8 x W. 35 3/4 x D. 6 in., 145lb. (141.3 x 90.8 x 15.2 cm)","Bequest of Benjamin Altman, 1913",,,,,,,,,,,,Sculpture,,http://www.metmuseum.org/art/collection/search/192716,https://www.wikidata.org/wiki/Q29383525,4/2/2025 4:52:28 AM,"Metropolitan Museum of Art, New York, NY",Infants|Women|Angels|Madonna and Child,http://vocab.getty.edu/page/aat/300189561|http://vocab.getty.edu/page/aat/300025943|http://vocab.getty.edu/page/aat/300379004|http://vocab.getty.edu/page/ia/901000052,https://www.wikidata.org/wiki/Q998|https://www.wikidata.org/wiki/Q467|https://www.wikidata.org/wiki/Q235113|https://www.wikidata.org/wiki/Q9309699',
+        '1979.206.193,False,True,False,312398,341,"Arts of Africa, Oceania, and the Americas",1979,Male figure,Made&ouml; (ambivalent spirit) altar figure,Senufo peoples,,,,,21915,Artist," ",Senufo artist," "," ",Senufo artist," ","          ","          ",,,,late 19th–mid-20th century,1870,1960,"Wood, pigment",H. 23 3/4 in. × W. 5 1/2 in. × D. 5 in. (60.3 × 14 × 12.7 cm),"The Michael C. Rockefeller Memorial Collection, Bequest of Nelson A. Rockefeller, 1979",,Korhogo,,,Côte d\'Ivoire,,,,,,Bandama River,Wood-Sculpture,,http://www.metmuseum.org/art/collection/search/312398,,12/20/2025 4:50:39 AM,"Metropolitan Museum of Art, New York, NY",Men,http://vocab.getty.edu/page/aat/300025928,https://www.wikidata.org/wiki/Q8441',
+        '60.71.14,False,False,True,437403,,European Paintings,1960,Painting,Christ and the Woman of Samaria,,,,,,16229,Artist,Style of,Rembrandt,"Dutch, ca. 1655"," ",Rembrandt,Dutch,1606      ,1669      ,,http://vocab.getty.edu/page/ulan/500011051,https://www.wikidata.org/wiki/Q5598,,1650,1660,Oil on wood,25 x 19 1/4 in. (63.5 x 48.9 cm),"Bequest of Lillian S. Timken, 1959",,,,,,,,,,,,Paintings,,http://www.metmuseum.org/art/collection/search/437403,https://www.wikidata.org/wiki/Q19905093,9/17/2025 4:49:46 AM,"Metropolitan Museum of Art, New York, NY",Men|Women|Christ,http://vocab.getty.edu/page/aat/300025928|http://vocab.getty.edu/page/aat/300025943|http://vocab.getty.edu/page/ia/901000087,https://www.wikidata.org/wiki/Q8441|https://www.wikidata.org/wiki/Q467|https://www.wikidata.org/wiki/Q642420',
+        '08.200.6,False,False,True,544141,108,Egyptian Art,1908,"Relief, temple of Amenemhat I",Lintel depicting Horus offering an &lt;em&gt;ankh&lt;/em&gt; sign to the Horus name of King Amenemhat I,,Middle Kingdom,Dynasty 12,reign of Amenemhat I -Senwosret I,,,,,,,,,,,,,,,ca. 1981–1952 BCE,-1986,-1947,"Limestone, paint","H. 61 × W. 96.5 × D. 13.3 cm, 182.3 kg (24 × 38 × 5 1/4 in., 402 lb.)","Rogers Fund, 1908",From,,,,Egypt,Memphite Region,Lisht North,Pyramid Temple of Amenemhat I,re-used in foundation,"MMA excavations, 1907–08",,,,http://www.metmuseum.org/art/collection/search/544141,https://www.wikidata.org/wiki/Q116249517,7/25/2026 4:56:29 AM,"Metropolitan Museum of Art, New York, NY",Horus,http://vocab.getty.edu/page/ia/901001076,https://www.wikidata.org/wiki/Q84122',
+        '60.598.69,False,False,False,984631,,Drawings and Prints,1960,Print,Salutation (The Annunciation),,,,,,90239161652739176895,Engraver|Artist|Draftsman|Publisher," |After|After intermediary draftsman| ",Valentine Green|Federico Barocci|Josiah Boydell|John Boydell,"British, Salford 1739–1813 London|Italian, Urbino ca. 1535–1612 Urbino|British, Hawarden, Flintshire 1752–1817 Middlesex|British, Dorrington, Shropshire 1720–1804 London"," | | | ","Green, Valentine|Barocci, Federico|Boydell, Josiah|Boydell, John",British|Italian|British|British,1739      |1535      |1752      |1720      ,1813      |1612      |1817      |1804      ,|||,http://vocab.getty.edu/page/ulan/500021991|http://vocab.getty.edu/page/ulan/500115210|http://vocab.getty.edu/page/ulan/500000714|http://vocab.getty.edu/page/ulan/500000875,https://www.wikidata.org/wiki/Q5770067|https://www.wikidata.org/wiki/Q316731|https://www.wikidata.org/wiki/Q6290431|https://www.wikidata.org/wiki/Q321419,"November 17, 1778",1778,1778,Mezzotint,Sheet: 24 1/4 × 18 in. (61.6 × 45.7 cm),"Bequest of Julia H. Manges, in memory of her husband, Dr. Morris Manges, 1960",,,,,,,,,,,,Prints,,http://www.metmuseum.org/art/collection/search/984631,,12/19/2026 4:57:40 AM,"Metropolitan Museum of Art, New York, NY",,,',
+      ].join('\r\n')}\r\n`,
+      'utf8',
+    );
+
+    const MIRROR_STUB_URLS = {
+      lfsPointerUrl: 'https://raw.search-mirror.test/metmuseum/openaccess/master/MetObjects.csv',
+      csvUrl: 'https://media.search-mirror.test/media/metmuseum/openaccess/master/MetObjects.csv',
+      atomFeedUrl:
+        'https://github.search-mirror.test/metmuseum/openaccess/commits/master/MetObjects.csv.atom',
+      commitsApiUrl:
+        'https://api.search-mirror.test/repos/metmuseum/openaccess/commits?path=MetObjects.csv&per_page=1',
+    } as const;
+
+    const mirrorTempDirs: string[] = [];
+
+    function makeTempMirrorPath(filename = 'met-mirror.sqlite'): string {
+      const dir = mkdtempSync(join(tmpdir(), 'met-search-mirror-'));
+      mirrorTempDirs.push(dir);
+      return join(dir, filename);
+    }
+
+    async function initSeededMirror(commitIsoUtc = '2026-12-21T13:06:00Z'): Promise<string> {
+      const mirrorPath = makeTempMirrorPath();
+      const oid = `sha256:${createHash('sha256').update(REPRO_SAMPLE_CSV).digest('hex')}`;
+      const pointer = `version https://git-lfs.github.com/spec/v1\noid ${oid}\nsize ${REPRO_SAMPLE_CSV.byteLength}\n`;
+      const atomXml = `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><updated>${commitIsoUtc}</updated></entry></feed>`;
+      const fetchImpl: typeof fetch = async (input) => {
+        const url = new URL(
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        );
+        if (url.hostname === 'raw.search-mirror.test') return new Response(pointer);
+        if (url.hostname === 'media.search-mirror.test') return new Response(REPRO_SAMPLE_CSV);
+        if (url.hostname === 'github.search-mirror.test') return new Response(atomXml);
+        throw new Error(`Unexpected mirror stub URL: ${url.href}`);
+      };
+      const service = await initMetMirrorService(
+        { mcpTransportType: 'stdio' },
+        { mirrorPath, urls: MIRROR_STUB_URLS, fetchImpl },
+      );
+      await service.init();
+      return mirrorPath;
+    }
+
+    afterEach(async () => {
+      await closeMetMirrorService();
+      while (mirrorTempDirs.length > 0) {
+        const dir = mirrorTempDirs.pop();
+        if (dir) rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps structuredContent and content[] byte-identical when unconfigured, missing, cold, or corrupt without creating a DB on read', async () => {
+      const page = {
+        total: 2,
+        objectIDs: [192716, 41318],
+        returned: 2,
+        truncated: false,
+        remaining: 0,
+        nextOffset: null,
+        offset: 0,
+      };
+      mockSearch.mockResolvedValue(page);
+
+      // Baseline: mirror singleton not initialized at all.
+      const baseline = await runToolContract(metSearchCollections, { q: 'Altman', limit: 2 });
+      const baselineText = contentText(baseline);
+      const baselineStructured = structuredOf(baseline);
+      expect(baselineStructured).not.toHaveProperty('rows');
+      expect(baselineStructured).not.toHaveProperty('rowsAsOf');
+
+      // Unconfigured mirrorPath: undefined
+      await initMetMirrorService({ mcpTransportType: 'stdio' }, { mirrorPath: undefined });
+      const unconfigured = await runToolContract(metSearchCollections, { q: 'Altman', limit: 2 });
+      expect(structuredOf(unconfigured)).toEqual(baselineStructured);
+      expect(contentText(unconfigured)).toBe(baselineText);
+
+      // Nonexistent mirrorPath — must NOT create any SQLite file on read.
+      const missingPath = makeTempMirrorPath('never-created.sqlite');
+      await initMetMirrorService({ mcpTransportType: 'stdio' }, { mirrorPath: missingPath });
+      const missing = await runToolContract(metSearchCollections, { q: 'Altman', limit: 2 });
+      expect(structuredOf(missing)).toEqual(baselineStructured);
+      expect(contentText(missing)).toBe(baselineText);
+      expect(existsSync(missingPath)).toBe(false);
+
+      // Cold mirror (file exists with empty SQLite schema, never completed init).
+      const coldPath = makeTempMirrorPath('cold.sqlite');
+      const coldService = await initMetMirrorService(
+        { mcpTransportType: 'stdio' },
+        { mirrorPath: coldPath },
+      );
+      await coldService.raw();
+      const cold = await runToolContract(metSearchCollections, { q: 'Altman', limit: 2 });
+      expect(structuredOf(cold)).toEqual(baselineStructured);
+      expect(contentText(cold)).toBe(baselineText);
+
+      // Corrupt file on disk — fail-soft to bare objectIDs.
+      const corruptPath = makeTempMirrorPath('corrupt.sqlite');
+      writeFileSync(corruptPath, 'corrupt-not-sqlite-data', 'utf8');
+      await initMetMirrorService({ mcpTransportType: 'stdio' }, { mirrorPath: corruptPath });
+      const corrupt = await runToolContract(metSearchCollections, { q: 'Altman', limit: 2 });
+      expect(structuredOf(corrupt)).toEqual(baselineStructured);
+      expect(contentText(corrupt)).toBe(baselineText);
+    });
+
+    it('attaches rowsAsOf and rows in exact objectIDs order from a ready SQLite mirror with 0 extra Met API calls', async () => {
+      await initSeededMirror('2026-12-21T13:06:00Z');
+      // Deliberately non-ascending order to verify lookup preserves search rank order.
+      const rankedIDs = [437403, 41318, 2020, 21814, 312398, 544141, 11492, 192716];
+      mockSearch.mockResolvedValue({
+        total: rankedIDs.length,
+        objectIDs: rankedIDs,
+        returned: rankedIDs.length,
+        truncated: false,
+        remaining: 0,
+        nextOffset: null,
+        offset: 0,
+      });
+
+      const result = await runToolContract(metSearchCollections, { q: 'sample', limit: 20 });
+      const structured = structuredOf(result) as {
+        notice?: string;
+        objectIDs: number[];
+        rows?: MetMirrorRow[];
+        rowsAsOf?: string;
+      };
+
+      expect(mockSearch).toHaveBeenCalledTimes(1);
+      expect(mockCountKeywordMatches).not.toHaveBeenCalled();
+      expect(mockKeepDepartmentMembers).not.toHaveBeenCalled();
+      expect(structured.notice).toBeUndefined();
+      expect(structured.rowsAsOf).toBe('2026-12-21');
+      expect(structured.rows?.map((r) => r.objectID)).toEqual(rankedIDs);
+
+      // Spot-check CSV normalization across the 11-row sample.
+      const byId = new Map((structured.rows ?? []).map((r) => [r.objectID, r]));
+      expect(byId.get(437403)).toMatchObject({
+        artistPrefix: 'Style of',
+        artistDisplayName: 'Rembrandt',
+        objectDate: '',
+        isPublicDomain: true,
+      });
+      expect(byId.get(41318)).toMatchObject({
+        title: null,
+        objectName: 'Snuff bottle',
+        accessionNumber: '14.40.559a, b',
+        isPublicDomain: true,
+      });
+      expect(byId.get(21814)?.title).toBe('Sword guard (Tsuba) Depicting Bodhidharma (達磨図鐔)');
+      expect(byId.get(312398)?.title).toBe('Madeö (ambivalent spirit) altar figure');
+      expect(byId.get(544141)?.title).toBe(
+        'Lintel depicting Horus offering an ankh sign to the Horus name of King Amenemhat I',
+      );
+      expect(byId.get(11492)).toMatchObject({
+        artistPrefix: '',
+        artistDisplayName: 'Hermon Atkins MacNeil',
+        isPublicDomain: false,
+      });
+      expect(byId.get(2020)?.creditLine).toBe(
+        'Purchase, Emily Crane Chadbourne Bequest,\nGifts of Mrs. J. Amory Haskell and Mrs. Russell\nSage, by exchange, and The Sylmaris Collection,\nGift of George Coe Graves, by exchange, 1972',
+      );
+
+      const text = contentText(result);
+      expect(text).toContain(
+        '**Object IDs:**\n437403, 41318, 2020, 21814, 312398, 544141, 11492, 192716',
+      );
+      expect(text).toContain('**Rows as of:** 2026-12-21');
+      expect(text).toContain('- **41318** — (Untitled)');
+      expect(text).toContain('**Artist:** Style of Rembrandt');
+      expect(text).toContain('**isPublicDomain:** Yes (CC0)');
+      expect(text).toContain('**isPublicDomain:** No');
+      expect(readMarkdownText(text)).toContain(byId.get(2020)!.creditLine);
+    });
+
+    it('attaches rows after department 7/17 keepDepartmentMembers filtering and joins both notices', async () => {
+      await initSeededMirror('2026-12-21T13:06:00Z');
+      // 1 and 2020 exist in the mirror, but keepDepartmentMembers filters them out.
+      mockSearch.mockResolvedValue({
+        total: 4,
+        objectIDs: [192716, 1, 2020, 9999999],
+        returned: 4,
+        truncated: false,
+        remaining: 0,
+        nextOffset: null,
+        offset: 0,
+      });
+      mockKeepDepartmentMembers.mockResolvedValue([192716, 9999999]);
+
+      const result = await runToolContract(metSearchCollections, {
+        q: 'relief',
+        departmentId: 7,
+        limit: 10,
+      });
+      const structured = structuredOf(result) as {
+        notice?: string;
+        objectIDs: number[];
+        rows?: MetMirrorRow[];
+        rowsAsOf?: string;
+      };
+
+      expect(structured.objectIDs).toEqual([192716, 9999999]);
+      expect(structured.rowsAsOf).toBe('2026-12-21');
+      expect(structured.rows?.map((r) => r.objectID)).toEqual([192716]);
+      expect(structured.notice).toContain('departments 7 (The Cloisters) and 17 (Medieval Art)');
+      expect(structured.notice).toContain(
+        '1 returned object ID is not in the local Open Access export (as of 2026-12-21); fetch it with met_get_object.',
+      );
+      const text = contentText(result);
+      expect(text).toContain('**Object IDs:**\n192716, 9999999');
+      expect(text).toContain('- **192716** — Madonna and Child with Angels');
+      expect(text).not.toContain('- **1** —');
+      expect(text).not.toContain('- **2020** —');
+      expect(readMarkdownText(text)).toContain(
+        '1 returned object ID is not in the local Open Access export (as of 2026-12-21); fetch it with met_get_object.',
+      );
+    });
+
+    it('omits rows and rowsAsOf when department 7/17 filtering empties the page', async () => {
+      await initSeededMirror('2026-12-21T13:06:00Z');
+      mockSearch.mockResolvedValue({
+        total: 2,
+        objectIDs: [1, 2020],
+        returned: 2,
+        truncated: false,
+        remaining: 0,
+        nextOffset: null,
+        offset: 0,
+      });
+      mockKeepDepartmentMembers.mockResolvedValue([]);
+
+      const result = await runToolContract(metSearchCollections, {
+        q: 'relief',
+        departmentId: 17,
+        limit: 10,
+      });
+      const structured = structuredOf(result);
+      expect(structured).not.toHaveProperty('rows');
+      expect(structured).not.toHaveProperty('rowsAsOf');
+      expect(structured.notice).toContain('departments 7 (The Cloisters) and 17 (Medieval Art)');
+      expect(structured.notice).not.toContain('local Open Access export');
+    });
+
+    it('returns rows: [] with rowsAsOf and a plural notice when all returned IDs are absent from the export', async () => {
+      await initSeededMirror('2026-12-21T13:06:00Z');
+      mockSearch.mockResolvedValue({
+        total: 2,
+        objectIDs: [8888888, 9999999],
+        returned: 2,
+        truncated: false,
+        remaining: 0,
+        nextOffset: null,
+        offset: 0,
+      });
+
+      const result = await runToolContract(metSearchCollections, { q: 'recent', limit: 2 });
+      const structured = structuredOf(result) as {
+        notice?: string;
+        rows?: MetMirrorRow[];
+        rowsAsOf?: string;
+      };
+      expect(structured.rowsAsOf).toBe('2026-12-21');
+      expect(structured.rows).toEqual([]);
+      expect(structured.notice).toBe(
+        '2 returned object IDs are not in the local Open Access export (as of 2026-12-21); fetch them with met_get_object.',
+      );
+      const text = contentText(result);
+      expect(text).toContain('**Object IDs:**\n8888888, 9999999');
+      expect(text).toContain('**Rows as of:** 2026-12-21\n**Rows:** none in local export');
+    });
+
+    it('omits rows and rowsAsOf on zero-match and offset-past-the-end pages', async () => {
+      await initSeededMirror('2026-12-21T13:06:00Z');
+      mockSearch.mockResolvedValueOnce(emptyPage);
+      mockSearch.mockResolvedValueOnce({ ...emptyPage, total: 50, offset: 50 });
+
+      for (const args of [{ q: 'zzznomatch' }, { q: 'sample', offset: 50 }]) {
+        const result = await runToolContract(metSearchCollections, args);
+        const structured = structuredOf(result);
+        expect(structured).not.toHaveProperty('rows');
+        expect(structured).not.toHaveProperty('rowsAsOf');
+        expect(contentText(result)).not.toContain('**Rows as of:**');
+      }
+    });
+
+    it('propagates caller abort during mirror lookup instead of failing soft', async () => {
+      await initSeededMirror('2026-12-21T13:06:00Z');
+      const controller = new AbortController();
+      mockSearch.mockImplementation(async () => {
+        controller.abort();
+        return {
+          total: 1,
+          objectIDs: [192716],
+          returned: 1,
+          truncated: false,
+          remaining: 0,
+          nextOffset: null,
+          offset: 0,
+        };
+      });
+
+      // Assert directly on handler() so runToolContract's post-handler abort check
+      // cannot mask a swallowed abort inside lookupRows.
+      const ctx = createMockContext({
+        signal: controller.signal,
+        errors: metSearchCollections.errors,
+      });
+      await expect(
+        metSearchCollections.handler(
+          metSearchCollections.input.parse({ q: 'Altman', limit: 1 }),
+          ctx,
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+
+      const result = await runToolContract(
+        metSearchCollections,
+        { q: 'Altman', limit: 1 },
+        { context: { signal: controller.signal } },
+      );
+      expect(result.isError).toBe(true);
+      expect((result.structuredContent as { error: { code: number } }).error.code).toBe(
+        JsonRpcErrorCode.RequestCancelled,
+      );
     });
   });
 });

@@ -6,12 +6,25 @@
  * @module tests/tools/met-list-objects.tool.test
  */
 
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createInMemoryStorage, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createInMemoryStorage,
+  createMockContext,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { z } from 'zod';
 import { metListObjects } from '@/mcp-server/tools/definitions/met-list-objects.tool.js';
+import {
+  closeMetMirrorService,
+  initMetMirrorService,
+  type MetMirrorRow,
+} from '@/services/met/met-mirror-service.js';
 import { initMetService } from '@/services/met/met-service.js';
 import { readMarkdownText } from '../helpers/read-markdown-text.js';
 
@@ -105,6 +118,8 @@ interface ListPage {
   offset: number;
   remaining: number;
   returned: number;
+  rows?: MetMirrorRow[];
+  rowsAsOf?: string;
   total: number;
   truncated: boolean;
 }
@@ -535,6 +550,85 @@ describe('met_list_objects (#26)', () => {
       expect(page.objectIDs).toEqual([545138, 555799]);
     });
 
+    it.each([
+      ['updatedSince', { updatedSince: ' 2026-09-26 ' }],
+      ['metadataDate', { metadataDate: ' 2026-09-26 ' }],
+    ])('trims surrounding whitespace on %s via padded_string (#72)', async (_field, args) => {
+      const page = pageOf(await list(args));
+
+      expect(page.objectIDs).toEqual([545138, 555799]);
+      expect(page.effectiveQuery).toBe('updatedSince="2026-09-26"');
+      expect(objectsRequests()[0]?.searchParams.get('metadataDate')).toBe('2026-09-26');
+    });
+
+    describe('MET_BLANK_FILTERS_AS_UNSET (#72)', () => {
+      async function loadTool(blankFiltersAsUnset?: string) {
+        vi.resetModules();
+        if (blankFiltersAsUnset !== undefined) {
+          vi.stubEnv('MET_BLANK_FILTERS_AS_UNSET', blankFiltersAsUnset);
+        }
+        const { serverInputOptions } = await import('@/config/server-config.js');
+        const { metListObjects: tool } = await import(
+          '@/mcp-server/tools/definitions/met-list-objects.tool.js'
+        );
+        const service = await import('@/services/met/met-service.js');
+        service.initMetService({} as AppConfig, createInMemoryStorage());
+        return {
+          tool,
+          call: (args: Record<string, unknown>) =>
+            runToolContract(tool, args as unknown as z.input<typeof tool.input>, {
+              input: serverInputOptions,
+            }),
+        };
+      }
+
+      afterEach(() => {
+        vi.unstubAllEnvs();
+      });
+
+      it('by default reads blank updatedSince and metadataDate as unset (#48) and rejects whitespace-only', async () => {
+        const { call } = await loadTool();
+
+        for (const args of [{ updatedSince: '' }, { metadataDate: '' }]) {
+          const result = await call(args);
+          const page = pageOf(result);
+          expect(page.total).toBe(RECORDS.length);
+          expect(page.effectiveQuery).toBe('no filter (whole collection)');
+          expect(readMarkdownText(textOf(result))).toContain('Query: no filter (whole collection)');
+        }
+        expect(objectsRequests().map((url) => url.search)).toEqual(['']);
+
+        for (const args of [{ updatedSince: '   ' }, { metadataDate: '   ' }]) {
+          const err = errorOf(await call(args));
+          expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+        }
+      });
+
+      it('with MET_BLANK_FILTERS_AS_UNSET=false rejects blank updatedSince and metadataDate while keeping padded_string', async () => {
+        const { call } = await loadTool('false');
+
+        for (const args of [{ updatedSince: '' }, { metadataDate: '' }]) {
+          const result = await call(args);
+          const err = errorOf(result);
+          expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+          expect(textOf(result)).toContain('updatedSince takes a date as YYYY-MM-DD');
+        }
+        expect(objectsRequests()).toHaveLength(0);
+
+        const padded = pageOf(await call({ metadataDate: ' 2026-09-26 ' }));
+        expect(padded.objectIDs).toEqual([545138, 555799]);
+        expect(objectsRequests()[0]?.searchParams.get('metadataDate')).toBe('2026-09-26');
+      });
+
+      it('keeps tools/list inputSchema byte-identical across both modes', async () => {
+        const { tool: enabledTool } = await loadTool();
+        const { tool: disabledTool } = await loadTool('false');
+        const toSchema = (t: typeof enabledTool) =>
+          JSON.stringify(t.input['~standard'].jsonSchema.input({ target: 'draft-2020-12' }));
+        expect(toSchema(enabledTool)).toBe(toSchema(disabledTool));
+      });
+    });
+
     it.each(['2026-09-01T00:00:00', '09/01/2026', '2026-9-1', '20260901'])(
       'rejects %s at the schema, before any request',
       async (updatedSince) => {
@@ -895,6 +989,225 @@ describe('met_list_objects (#26)', () => {
         nextOffset: null,
       });
       expect(text).toContain('**Returned IDs:** 0 (offset beyond result set)');
+    });
+  });
+
+  // --- #71: opt-in local Open Access CSV mirror rows ---
+
+  describe('local Open Access mirror rows (#71)', () => {
+    /** Verbatim 11-row Met Open Access CSV fixture (UTF-8 BOM + CRLF + quoted CRLF). */
+    const REPRO_SAMPLE_CSV = Buffer.from(
+      `\uFEFF${[
+        'Object Number,Is Highlight,Is Timeline Work,Is Public Domain,Object ID,Gallery Number,Department,AccessionYear,Object Name,Title,Culture,Period,Dynasty,Reign,Portfolio,Constituent ID,Artist Role,Artist Prefix,Artist Display Name,Artist Display Bio,Artist Suffix,Artist Alpha Sort,Artist Nationality,Artist Begin Date,Artist End Date,Artist Gender,Artist ULAN URL,Artist Wikidata URL,Object Date,Object Begin Date,Object End Date,Medium,Dimensions,Credit Line,Geography Type,City,State,County,Country,Region,Subregion,Locale,Locus,Excavation,River,Classification,Rights and Reproduction,Link Resource,Object Wikidata URL,Metadata Date,Repository,Tags,Tags AAT URL,Tags Wikidata URL',
+        '1979.486.1,False,False,False,1,,The American Wing,1979,Coin,One-dollar Liberty Head Coin,,,,,,16429,Maker," ",James Barton Longacre,"American, Delaware County, Pennsylvania 1794–1869 Philadelphia, Pennsylvania"," ","Longacre, James Barton",American,1794      ,1869      ,,http://vocab.getty.edu/page/ulan/500011409,https://www.wikidata.org/wiki/Q3806459,1853,1853,1853,Gold,Dimensions unavailable,"Gift of Heinz L. Stoppelmann, 1979",,,,,,,,,,,,,,http://www.metmuseum.org/art/collection/search/1,,8/14/2024 4:52:51 AM,"Metropolitan Museum of Art, New York, NY",,,',
+        '"1972.130a, b",False,False,True,2020,753,The American Wing,1972,Chest of drawers,Chest of Drawers,American,,,,,136,Maker,Attributed to,John Goddard,1723/1724–1785," ","Goddard, John",American,1723      ,1785      ,,http://vocab.getty.edu/page/ulan/500008584,https://www.wikidata.org/wiki/Q62607058,1755–85,1755,1785,"Mahogany, white pine, chestnut",34 3/4 x 36 3/4 x 21 1/2 in. (88.3 x 93.3 x 54.6 cm),"Purchase, Emily Crane Chadbourne Bequest,',
+        'Gifts of Mrs. J. Amory Haskell and Mrs. Russell',
+        'Sage, by exchange, and The Sylmaris Collection,',
+        'Gift of George Coe Graves, by exchange, 1972",Made in,Newport,,,United States,,,,,,,,,http://www.metmuseum.org/art/collection/search/2020,https://www.wikidata.org/wiki/Q116371818,11/21/2025 10:05:27 AM,"Metropolitan Museum of Art, New York, NY",,,',
+        '"39.65.54a, b",False,True,False,11492,765,The American Wing,1939,Sculpture,A Chief of the Multnomah Tribe,American,,,,,1620874361,Artist|Founder," |Cast by",Hermon Atkins MacNeil|Roman Bronze Works,"American, Everett, Massachusetts 1866–1947 Queens, New York| "," | ","MacNeil, Hermon Atkins|Roman Bronze Works",American| ,1866      |          ,1947      |          ,|,http://vocab.getty.edu/page/ulan/500027891|,https://www.wikidata.org/wiki/Q610214|,1903; cast ca.1907,1903,1907,Bronze,37 x 10 x 10 1/4 in. (94 x 25.4 x 26 cm),"Bequest of Jacob Ruppert, 1939",,,,,,,,,,,,,,http://www.metmuseum.org/art/collection/search/11492,https://www.wikidata.org/wiki/Q83559781,1/14/2026 4:51:02 AM,"Metropolitan Museum of Art, New York, NY",Bow and Arrow|Men," |http://vocab.getty.edu/page/aat/300025928",https://www.wikidata.org/wiki/Q19827042|https://www.wikidata.org/wiki/Q8441',
+        '91.1.800,False,False,True,21814,,Arms and Armor,1891,Sword guard (Tsuba),Sword guard (&lt;i&gt;Tsuba&lt;/i&gt;) Depicting Bodhidharma (達磨図鐔),Japanese,,,,,,,,,,,,,,,,,,18th century,1701,1800,"Iron, gold, silver",D. 3 1/4 in. (8.3 cm); thickness 9/16 in. (1.4 cm); Wt. 8.9 oz. (252.3 g),"Edward C. Moore Collection, Bequest of Edward C. Moore, 1891",,,,,,,,,,,,Sword Furniture-Tsuba,,http://www.metmuseum.org/art/collection/search/21814,,10/6/2025 4:51:04 AM,"Metropolitan Museum of Art, New York, NY",Men,http://vocab.getty.edu/page/aat/300025928,https://www.wikidata.org/wiki/Q8441',
+        '"14.40.559a, b",False,False,True,41318,,Asian Art,1914,Snuff bottle,,China,"Qing dynasty (1644–1911), Daoguang mark and period (1821–50)",,,,,,,,,,,,,,,,,,1821,1850,"Porcelain with overglazed enamel colors, ivory stopper",H. 2 1/2 in. (6.4 cm),"Bequest of Benjamin Altman, 1913",,,,,,,,,,,,Snuff Bottles,,http://www.metmuseum.org/art/collection/search/41318,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Ducks|Lotuses,http://vocab.getty.edu/page/aat/300250047|http://vocab.getty.edu/page/aat/300375570,https://www.wikidata.org/wiki/Q3736439|https://www.wikidata.org/wiki/Q3645698',
+        '53.60.14,False,False,True,70993,,Asian Art,1953,Rank badge,흉배 _조선|胸背  朝鮮|Civil-Official Hyungbae (Rank Badge),Korea,Joseon dynasty (1392–1910),,,,,,,,,,,,,,,,,late 19th century,1867,1899,Silk embroidery on silk damask,8 1/2 x 8 in. (21.59 x 20.32 cm),"Seymour Fund, 1953",,,,,,,,,,,,Textiles-Embroidered,,http://www.metmuseum.org/art/collection/search/70993,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Cranes,http://vocab.getty.edu/page/aat/300254555,https://www.wikidata.org/wiki/Q25365',
+        '14.40.675,True,True,True,192716,604,European Sculpture and Decorative Arts,1914,Relief,Madonna and Child with Angels,"Italian, Florence",,,,,16505,Artist," ",Antonio Rossellino,"Italian, Settignano 1427–ca. 1479 Florence"," ","Rossellino, Antonio",Italian,1427      ,1479      ,,http://vocab.getty.edu/page/ulan/500002855,https://www.wikidata.org/wiki/Q256079,ca. 1455–60,1450,1465,Marble with gilt details on halo and dress,"Overall (confirmed): H. 28 7/8 x W. 21 1/8 in., 90lb. (73.3 x 53.7 cm, 40.8237kg);',
+        'Framed: H. 55 5/8 x W. 35 3/4 x D. 6 in., 145lb. (141.3 x 90.8 x 15.2 cm)","Bequest of Benjamin Altman, 1913",,,,,,,,,,,,Sculpture,,http://www.metmuseum.org/art/collection/search/192716,https://www.wikidata.org/wiki/Q29383525,4/2/2025 4:52:28 AM,"Metropolitan Museum of Art, New York, NY",Infants|Women|Angels|Madonna and Child,http://vocab.getty.edu/page/aat/300189561|http://vocab.getty.edu/page/aat/300025943|http://vocab.getty.edu/page/aat/300379004|http://vocab.getty.edu/page/ia/901000052,https://www.wikidata.org/wiki/Q998|https://www.wikidata.org/wiki/Q467|https://www.wikidata.org/wiki/Q235113|https://www.wikidata.org/wiki/Q9309699',
+        '1979.206.193,False,True,False,312398,341,"Arts of Africa, Oceania, and the Americas",1979,Male figure,Made&ouml; (ambivalent spirit) altar figure,Senufo peoples,,,,,21915,Artist," ",Senufo artist," "," ",Senufo artist," ","          ","          ",,,,late 19th–mid-20th century,1870,1960,"Wood, pigment",H. 23 3/4 in. × W. 5 1/2 in. × D. 5 in. (60.3 × 14 × 12.7 cm),"The Michael C. Rockefeller Memorial Collection, Bequest of Nelson A. Rockefeller, 1979",,Korhogo,,,Côte d\'Ivoire,,,,,,Bandama River,Wood-Sculpture,,http://www.metmuseum.org/art/collection/search/312398,,12/20/2025 4:50:39 AM,"Metropolitan Museum of Art, New York, NY",Men,http://vocab.getty.edu/page/aat/300025928,https://www.wikidata.org/wiki/Q8441',
+        '60.71.14,False,False,True,437403,,European Paintings,1960,Painting,Christ and the Woman of Samaria,,,,,,16229,Artist,Style of,Rembrandt,"Dutch, ca. 1655"," ",Rembrandt,Dutch,1606      ,1669      ,,http://vocab.getty.edu/page/ulan/500011051,https://www.wikidata.org/wiki/Q5598,,1650,1660,Oil on wood,25 x 19 1/4 in. (63.5 x 48.9 cm),"Bequest of Lillian S. Timken, 1959",,,,,,,,,,,,Paintings,,http://www.metmuseum.org/art/collection/search/437403,https://www.wikidata.org/wiki/Q19905093,9/17/2025 4:49:46 AM,"Metropolitan Museum of Art, New York, NY",Men|Women|Christ,http://vocab.getty.edu/page/aat/300025928|http://vocab.getty.edu/page/aat/300025943|http://vocab.getty.edu/page/ia/901000087,https://www.wikidata.org/wiki/Q8441|https://www.wikidata.org/wiki/Q467|https://www.wikidata.org/wiki/Q642420',
+        '08.200.6,False,False,True,544141,108,Egyptian Art,1908,"Relief, temple of Amenemhat I",Lintel depicting Horus offering an &lt;em&gt;ankh&lt;/em&gt; sign to the Horus name of King Amenemhat I,,Middle Kingdom,Dynasty 12,reign of Amenemhat I -Senwosret I,,,,,,,,,,,,,,,ca. 1981–1952 BCE,-1986,-1947,"Limestone, paint","H. 61 × W. 96.5 × D. 13.3 cm, 182.3 kg (24 × 38 × 5 1/4 in., 402 lb.)","Rogers Fund, 1908",From,,,,Egypt,Memphite Region,Lisht North,Pyramid Temple of Amenemhat I,re-used in foundation,"MMA excavations, 1907–08",,,,http://www.metmuseum.org/art/collection/search/544141,https://www.wikidata.org/wiki/Q116249517,7/25/2026 4:56:29 AM,"Metropolitan Museum of Art, New York, NY",Horus,http://vocab.getty.edu/page/ia/901001076,https://www.wikidata.org/wiki/Q84122',
+        '60.598.69,False,False,False,984631,,Drawings and Prints,1960,Print,Salutation (The Annunciation),,,,,,90239161652739176895,Engraver|Artist|Draftsman|Publisher," |After|After intermediary draftsman| ",Valentine Green|Federico Barocci|Josiah Boydell|John Boydell,"British, Salford 1739–1813 London|Italian, Urbino ca. 1535–1612 Urbino|British, Hawarden, Flintshire 1752–1817 Middlesex|British, Dorrington, Shropshire 1720–1804 London"," | | | ","Green, Valentine|Barocci, Federico|Boydell, Josiah|Boydell, John",British|Italian|British|British,1739      |1535      |1752      |1720      ,1813      |1612      |1817      |1804      ,|||,http://vocab.getty.edu/page/ulan/500021991|http://vocab.getty.edu/page/ulan/500115210|http://vocab.getty.edu/page/ulan/500000714|http://vocab.getty.edu/page/ulan/500000875,https://www.wikidata.org/wiki/Q5770067|https://www.wikidata.org/wiki/Q316731|https://www.wikidata.org/wiki/Q6290431|https://www.wikidata.org/wiki/Q321419,"November 17, 1778",1778,1778,Mezzotint,Sheet: 24 1/4 × 18 in. (61.6 × 45.7 cm),"Bequest of Julia H. Manges, in memory of her husband, Dr. Morris Manges, 1960",,,,,,,,,,,,Prints,,http://www.metmuseum.org/art/collection/search/984631,,12/19/2026 4:57:40 AM,"Metropolitan Museum of Art, New York, NY",,,',
+      ].join('\r\n')}\r\n`,
+      'utf8',
+    );
+
+    const MIRROR_STUB_URLS = {
+      lfsPointerUrl: 'https://raw.list-mirror.test/metmuseum/openaccess/master/MetObjects.csv',
+      csvUrl: 'https://media.list-mirror.test/media/metmuseum/openaccess/master/MetObjects.csv',
+      atomFeedUrl:
+        'https://github.list-mirror.test/metmuseum/openaccess/commits/master/MetObjects.csv.atom',
+      commitsApiUrl:
+        'https://api.list-mirror.test/repos/metmuseum/openaccess/commits?path=MetObjects.csv&per_page=1',
+    } as const;
+
+    const mirrorTempDirs: string[] = [];
+
+    function makeTempMirrorPath(filename = 'met-mirror.sqlite'): string {
+      const dir = mkdtempSync(join(tmpdir(), 'met-list-mirror-'));
+      mirrorTempDirs.push(dir);
+      return join(dir, filename);
+    }
+
+    async function initSeededMirror(commitIsoUtc = '2026-12-21T13:06:00Z'): Promise<string> {
+      const mirrorPath = makeTempMirrorPath();
+      const oid = `sha256:${createHash('sha256').update(REPRO_SAMPLE_CSV).digest('hex')}`;
+      const pointer = `version https://git-lfs.github.com/spec/v1\noid ${oid}\nsize ${REPRO_SAMPLE_CSV.byteLength}\n`;
+      const atomXml = `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><updated>${commitIsoUtc}</updated></entry></feed>`;
+      const fetchImpl: typeof fetch = async (input) => {
+        const url = new URL(
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        );
+        if (url.hostname === 'raw.list-mirror.test') return new Response(pointer);
+        if (url.hostname === 'media.list-mirror.test') return new Response(REPRO_SAMPLE_CSV);
+        if (url.hostname === 'github.list-mirror.test') return new Response(atomXml);
+        throw new Error(`Unexpected mirror stub URL: ${url.href}`);
+      };
+      const service = await initMetMirrorService(
+        { mcpTransportType: 'stdio' },
+        { mirrorPath, urls: MIRROR_STUB_URLS, fetchImpl },
+      );
+      await service.init();
+      return mirrorPath;
+    }
+
+    afterEach(async () => {
+      await closeMetMirrorService();
+      while (mirrorTempDirs.length > 0) {
+        const dir = mirrorTempDirs.pop();
+        if (dir) rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps structuredContent and content[] byte-identical when unconfigured, missing, cold, or corrupt without creating a DB on read', async () => {
+      const baseline = await list({ departmentId: 10 });
+      const baselinePage = pageOf(baseline);
+      const baselineText = textOf(baseline);
+      expect(baselinePage).not.toHaveProperty('rows');
+      expect(baselinePage).not.toHaveProperty('rowsAsOf');
+
+      await initMetMirrorService({ mcpTransportType: 'stdio' }, { mirrorPath: undefined });
+      const unconfigured = await list({ departmentId: 10 });
+      expect(pageOf(unconfigured)).toEqual(baselinePage);
+      expect(textOf(unconfigured)).toBe(baselineText);
+
+      const missingPath = makeTempMirrorPath('never-created.sqlite');
+      await initMetMirrorService({ mcpTransportType: 'stdio' }, { mirrorPath: missingPath });
+      const missing = await list({ departmentId: 10 });
+      expect(pageOf(missing)).toEqual(baselinePage);
+      expect(textOf(missing)).toBe(baselineText);
+      expect(existsSync(missingPath)).toBe(false);
+
+      const coldPath = makeTempMirrorPath('cold.sqlite');
+      const coldService = await initMetMirrorService(
+        { mcpTransportType: 'stdio' },
+        { mirrorPath: coldPath },
+      );
+      await coldService.raw();
+      const cold = await list({ departmentId: 10 });
+      expect(pageOf(cold)).toEqual(baselinePage);
+      expect(textOf(cold)).toBe(baselineText);
+
+      const corruptPath = makeTempMirrorPath('corrupt.sqlite');
+      writeFileSync(corruptPath, 'corrupt-not-sqlite-data', 'utf8');
+      await initMetMirrorService({ mcpTransportType: 'stdio' }, { mirrorPath: corruptPath });
+      const corrupt = await list({ departmentId: 10 });
+      expect(pageOf(corrupt)).toEqual(baselinePage);
+      expect(textOf(corrupt)).toBe(baselineText);
+    });
+
+    it('attaches rowsAsOf and rows in ascending objectIDs order from a ready SQLite mirror with 0 extra Met API calls', async () => {
+      await initSeededMirror('2026-12-21T13:06:00Z');
+      fetchMock.mockImplementation((request: unknown) =>
+        new URL(String(request)).pathname === OBJECTS_PATH
+          ? Promise.resolve(jsonResponse({ total: 4, objectIDs: [437403, 2020, 192716, 41318] }))
+          : upstream(request),
+      );
+
+      const result = await list({});
+      const page = pageOf(result);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(page.objectIDs).toEqual([2020, 41318, 192716, 437403]);
+      expect(page.rowsAsOf).toBe('2026-12-21');
+      expect(page.rows?.map((r) => r.objectID)).toEqual([2020, 41318, 192716, 437403]);
+      expect(page.notice).toBeUndefined();
+
+      const text = textOf(result);
+      expect(text).toContain('**Object IDs:**\n2020, 41318, 192716, 437403');
+      expect(text).toContain('**Rows as of:** 2026-12-21');
+      expect(text).toContain('- **41318** — (Untitled)');
+      expect(text).toContain('**Artist:** Style of Rembrandt');
+      expect(readMarkdownText(text)).toContain(page.rows?.[0]?.creditLine ?? '');
+    });
+
+    it('joins the missing-ID notice with the over-500 limit-clamp notice without overwriting it', async () => {
+      await initSeededMirror('2026-12-21T13:06:00Z');
+      // 505 total IDs: 1 and 2020 are in the 11-row sample; the remaining 503 are not.
+      const ids = [1, 2020, ...Array.from({ length: 503 }, (_, i) => 9_000_000 + i)];
+      fetchMock.mockImplementation((request: unknown) =>
+        new URL(String(request)).pathname === OBJECTS_PATH
+          ? Promise.resolve(jsonResponse({ total: ids.length, objectIDs: ids }))
+          : upstream(request),
+      );
+
+      const result = await list({ limit: 600 });
+      const page = pageOf(result);
+      expect(page.returned).toBe(500);
+      expect(page.truncated).toBe(true);
+      expect(page.rowsAsOf).toBe('2026-12-21');
+      expect(page.rows?.map((r) => r.objectID)).toEqual([1, 2020]);
+      expect(page.notice).toBe(
+        'limit 600 is above the 500-ID page maximum, so this page was read with limit 500; continue from nextOffset. 498 returned object IDs are not in the local Open Access export (as of 2026-12-21); fetch them with met_get_object.',
+      );
+      const text = textOf(result);
+      expect(text).toContain('limit 600 is above the 500-ID page maximum');
+      expect(text).toContain(
+        '498 returned object IDs are not in the local Open Access export (as of 2026-12-21); fetch them with met_get_object.',
+      );
+    });
+
+    it('returns rows: [] with rowsAsOf and missing-ID notice when all returned IDs are absent from the export', async () => {
+      await initSeededMirror('2026-12-21T13:06:00Z');
+      // Department 10 fixture IDs (544100, 545138, 555799) are none of the 11 sample rows.
+      const result = await list({ departmentId: 10 });
+      const page = pageOf(result);
+      expect(page.objectIDs).toEqual([544100, 545138, 555799]);
+      expect(page.rowsAsOf).toBe('2026-12-21');
+      expect(page.rows).toEqual([]);
+      expect(page.notice).toBe(
+        '3 returned object IDs are not in the local Open Access export (as of 2026-12-21); fetch them with met_get_object.',
+      );
+      const text = textOf(result);
+      expect(text).toContain('**Object IDs:**\n544100, 545138, 555799');
+      expect(text).toContain('**Rows as of:** 2026-12-21\n**Rows:** none in local export');
+    });
+
+    it('omits rows and rowsAsOf on zero-match and offset-past-the-end pages', async () => {
+      await initSeededMirror('2026-12-21T13:06:00Z');
+      for (const args of [{ departmentId: 10, updatedSince: '2026-09-27' }, { offset: 50 }]) {
+        const result = await list(args);
+        const page = pageOf(result);
+        expect(page).not.toHaveProperty('rows');
+        expect(page).not.toHaveProperty('rowsAsOf');
+        expect(textOf(result)).not.toContain('**Rows as of:**');
+      }
+    });
+
+    it('propagates caller abort during mirror lookup instead of failing soft', async () => {
+      await initSeededMirror('2026-12-21T13:06:00Z');
+      fetchMock.mockImplementation((request: unknown) =>
+        new URL(String(request)).pathname === OBJECTS_PATH
+          ? Promise.resolve(jsonResponse({ total: 1, objectIDs: [192716] }))
+          : upstream(request),
+      );
+
+      // Prime the list cache so listObjects returns cleanly and lookupRows is the
+      // step that observes the aborted signal directly.
+      expect(pageOf(await list({ limit: 1 })).rows?.map((r) => r.objectID)).toEqual([192716]);
+
+      const controller = new AbortController();
+      controller.abort();
+
+      const ctx = createMockContext({
+        signal: controller.signal,
+        errors: metListObjects.errors,
+      });
+      await expect(
+        metListObjects.handler(metListObjects.input.parse({ limit: 1 }), ctx),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+
+      const result = await runToolContract(
+        metListObjects,
+        { limit: 1 },
+        { context: { signal: controller.signal } },
+      );
+      expect(errorOf(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
     });
   });
 });

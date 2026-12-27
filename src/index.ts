@@ -5,17 +5,20 @@
  */
 
 import { createApp } from '@cyanheads/mcp-ts-core';
+import { serverInputOptions } from './config/server-config.js';
 import { metOpenExplorerUi } from './mcp-server/resources/definitions/met-open-explorer-ui.app-resource.js';
 import { metGetObject } from './mcp-server/tools/definitions/met-get-object.tool.js';
 import { metListDepartments } from './mcp-server/tools/definitions/met-list-departments.tool.js';
 import { metListObjects } from './mcp-server/tools/definitions/met-list-objects.tool.js';
 import { metOpenExplorer } from './mcp-server/tools/definitions/met-open-explorer.app-tool.js';
 import { metSearchCollections } from './mcp-server/tools/definitions/met-search-collections.tool.js';
+import { closeMetMirrorService, initMetMirrorService } from './services/met/met-mirror-service.js';
 import { initMetService } from './services/met/met-service.js';
 
 await createApp({
   name: 'met-museum-mcp-server',
   title: 'met-museum-mcp-server',
+  input: serverInputOptions,
   tools: [metListDepartments, metSearchCollections, metListObjects, metGetObject, metOpenExplorer],
   resources: [metOpenExplorerUi],
   prompts: [],
@@ -32,7 +35,11 @@ await createApp({
     'For interactive browsing in MCP Apps hosts, met_open_explorer opens a gallery from an optional keyword, departmentId and search filters. Each page loads up to four records against the same request budget.',
     'The met-museum-guide skill (skill://met-museum-guide/SKILL.md) carries the gates for fetch budgets, artist and culture attribution, date windows, splitting a search past the 10,000 window, reading geoLocation matches, and reading and counting medium matches.',
   ].join('\n'),
-  setup(core) {
+  async setup(core) {
     initMetService(core.config, core.storage);
+    await initMetMirrorService(core.config);
+  },
+  async teardown() {
+    await closeMetMirrorService();
   },
 });

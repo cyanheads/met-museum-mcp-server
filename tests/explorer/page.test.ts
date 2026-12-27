@@ -133,6 +133,47 @@ it('propagates cancellation during hydration', async () => {
   });
 });
 
+it('loads pages cleanly when met_search_collections and met_list_objects include local mirror rows (#71)', async () => {
+  const mirrorFields = {
+    rowsAsOf: '2026-12-21',
+    rows: [
+      {
+        objectID: 3,
+        title: null,
+        objectName: 'Snuff bottle',
+        artistPrefix: '',
+        artistDisplayName: '',
+        objectDate: '1821',
+        accessionNumber: '14.40.559a, b',
+        creditLine: 'Purchase,\nBequest of Benjamin Altman, 1913',
+        GalleryNumber: '',
+        isPublicDomain: true,
+      },
+    ],
+  };
+
+  for (const launchTarget of [
+    start,
+    { tool: 'met_list_objects', seed: { departmentId: 10 } } as const,
+  ]) {
+    const callServerTool = vi
+      .fn<App['callServerTool']>()
+      .mockResolvedValueOnce(reply({ ...page, ...mirrorFields }))
+      .mockResolvedValueOnce(reply({ objects: [work], failed: [] }));
+    const loaded = await loadPage({ callServerTool }, launchTarget, 12, signal);
+    expect(loaded).toMatchObject({
+      total: 70,
+      nextOffset: 16,
+      objectIDs: [3, 4],
+      objects: [work],
+      notices: ['Combined count.'],
+      errors: [],
+    });
+    expect(loaded).not.toHaveProperty('rows');
+    expect(loaded).not.toHaveProperty('rowsAsOf');
+  }
+});
+
 it('shares the selected record without a lookup, using only supported content types', async () => {
   const updateModelContext = vi.fn<App['updateModelContext']>().mockResolvedValue({});
   await share(

@@ -6,7 +6,14 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { recordBlankFiltersUnset, resolveBlankFilters } from '@/mcp-server/tools/blank-filters.js';
+import {
+  formatMirrorRows,
+  mirrorRowsOutputFields,
+  missingMirrorRowsNotice,
+} from '@/mcp-server/tools/mirror-rows.js';
 import { pageLimitInput, servePageLimit } from '@/mcp-server/tools/page-limit.js';
+import { getMetMirrorService } from '@/services/met/met-mirror-service.js';
 import {
   getMetService,
   PAGE_MAX_IDS,
@@ -121,7 +128,7 @@ function describeQuery({ limit: _limit, offset: _offset, ...applied }: SearchInp
 export const metSearchCollections = tool('met_search_collections', {
   title: 'Search Met Collection',
   description:
-    'Search the Metropolitan Museum of Art collection by keyword and optional filters. Returns the total match count and one page of matching object IDs, which met_get_object resolves to full records. Relevance is keyword-based, not semantic; department and geographic filters narrow results more than a longer query. Paging reaches only the first 10,000 matches of any search, so narrow a larger one with filters. The medium parameter takes one object type as the Met spells it ("Paintings", "Sculpture"), not a material like "Oil on canvas". hasImages also includes copyrighted works; CC0 status is per object, from the isPublicDomain and hasCC0Image fields on met_get_object. isHighlight accepts true only. isOnView restricts results to works currently on display in a Met gallery.',
+    'Search the Metropolitan Museum of Art collection by keyword and optional filters. Returns the total match count and one page of matching object IDs, which met_get_object resolves to full records. Relevance is keyword-based, not semantic; department and geographic filters narrow results more than a longer query. Paging reaches only the first 10,000 matches of any search, so narrow a larger one with filters. The medium parameter takes one object type as the Met spells it ("Paintings", "Sculpture"), not a material like "Oil on canvas". hasImages also includes copyrighted works; CC0 status is per object, from the isPublicDomain and hasCC0Image fields on met_get_object. isHighlight accepts true only. isOnView restricts results to works currently on display in a Met gallery. When a local Met Open Access mirror is configured, rows and rowsAsOf accompany returned objectIDs with zero extra Met API requests.',
   annotations: { readOnlyHint: true, idempotentHint: true },
   /**
    * `q` is the Met API's own parameter name, kept so the tool reads like the
@@ -256,13 +263,14 @@ export const metSearchCollections = tool('met_search_collections', {
       .describe(
         'The resolved offset this page was read from — the offset input after its default of 0. When it is nonzero and at or beyond the smaller of total and 10,000, the page is empty because the offset ran past what paging reaches, not because the search found nothing.',
       ),
+    ...mirrorRowsOutputFields,
   }),
   enrichment: {
     notice: z
       .string()
       .optional()
       .describe(
-        'Present when a date was clamped (with the requested and applied years), when total is 0, when total exceeds 10,000, when a limit above 500 was read as a 500-ID page with matches still remaining, or when departmentId is 7 or 17; several apply as one string. For a limit above 500 it says the page was read with limit 500 and to continue from nextOffset. With total 0 it says whether the keyword matches nothing or the filters removed every match, naming the filters to correct or drop. Above 10,000 it states that only the first 10,000 matches are reachable by paging, and that filters or a more specific keyword bring the rest into reach. For departmentId 7 or 17 it states that total counts both departments and a page can hold fewer than limit IDs, or that the department filter could not be applied to this page.',
+        'Present when a date was clamped (with the requested and applied years), when total is 0, when total exceeds 10,000, when a limit above 500 was read as a 500-ID page with matches still remaining, when departmentId is 7 or 17, or when a local Open Access mirror omits one or more returned objectIDs; several apply as one string. For a limit above 500 it says the page was read with limit 500 and to continue from nextOffset. With total 0 it says whether the keyword matches nothing or the filters removed every match, naming the filters to correct or drop. Above 10,000 it states that only the first 10,000 matches are reachable by paging, and that filters or a more specific keyword bring the rest into reach. For departmentId 7 or 17 it states that total counts both departments and a page can hold fewer than limit IDs, or that the department filter could not be applied to this page. When the local mirror omits returned IDs, it reports how many were missing from that export date and directs you to met_get_object.',
       ),
     effectiveQuery: z
       .string()
@@ -305,7 +313,7 @@ export const metSearchCollections = tool('met_search_collections', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'q is whitespace-only, or medium or geoLocation was supplied blank — an empty array, or an entry with no non-whitespace characters.',
+      when: 'q is whitespace-only, or medium or geoLocation was supplied whitespace-only (or empty — "", [], [""] — when blank optional filters are not treated as unset).',
       recovery:
         'Supply a non-blank value for the named field, or omit the optional filter entirely.',
       severity: 'warning',
@@ -370,12 +378,12 @@ export const metSearchCollections = tool('met_search_collections', {
     }
 
     /**
-     * Reject blank filter values before any upstream call. The Met search ignores
-     * a blank parameter, and a blank the URL builder drops is skipped the same way,
-     * so either path silently widens the search to unfiltered — indistinguishable
-     * from a correct answer at the call site. The only safe handling is to refuse.
-     * Ordered after the date-range checks so a request invalid on both counts
-     * reports the same fault it reports today.
+     * Validate required `q` and optional `medium` / `geoLocation` filters before
+     * any upstream call. Never forward a blank parameter to Met (which ignores
+     * it). Whitespace-only values are always rejected; form blanks (`""`, `[]`,
+     * `[""]`) normalize to unset when MET_BLANK_FILTERS_AS_UNSET is on (and
+     * reject when off). Ordered after the date-range checks so a request invalid
+     * on both counts reports the same fault it reports today.
      */
     if (input.q.trim() === '') {
       throw ctx.fail(
@@ -383,23 +391,9 @@ export const metSearchCollections = tool('met_search_collections', {
         'q is whitespace-only — it must contain at least one non-whitespace character.',
       );
     }
-    if (input.medium?.trim() === '') {
-      throw ctx.fail(
-        'invalid_filter',
-        'medium is blank — supply an object type such as "Paintings", or omit the filter.',
-      );
-    }
-    if (input.geoLocation?.length === 0) {
-      throw ctx.fail(
-        'invalid_filter',
-        'geoLocation is an empty array — supply at least one location, or omit the filter.',
-      );
-    }
-    if (input.geoLocation?.some((location) => location.trim() === '')) {
-      throw ctx.fail(
-        'invalid_filter',
-        'geoLocation contains a blank entry — every value must be a non-blank location name.',
-      );
+    const resolvedFilters = resolveBlankFilters(input);
+    if (!resolvedFilters.ok) {
+      throw ctx.fail('invalid_filter', resolvedFilters.message);
     }
 
     // One budget for every request below: the department lookup, the search, the keyword count, and the 7/17 department list.
@@ -419,6 +413,9 @@ export const metSearchCollections = tool('met_search_collections', {
         );
       }
     }
+
+    // Record handler-normalized blanks only after every validation check has passed.
+    recordBlankFiltersUnset(resolvedFilters.unsetFields, 'met_search_collections', ctx);
 
     // Upstream reads a larger limit as 500 without saying so: send 500 and disclose the cut.
     const pageLimit = servePageLimit(input.limit, 'met_search_collections');
@@ -442,9 +439,9 @@ export const metSearchCollections = tool('met_search_collections', {
       hasImages: input.hasImages,
       isHighlight: input.isHighlight,
       isOnView: input.isOnView,
-      medium: input.medium,
+      medium: resolvedFilters.medium,
       departmentId: input.departmentId,
-      geoLocation: input.geoLocation,
+      geoLocation: resolvedFilters.geoLocation,
       dateBegin: input.dateBegin,
       dateEnd: input.dateEnd,
     };
@@ -513,9 +510,16 @@ export const metSearchCollections = tool('met_search_collections', {
       notices.push(combinedDepartmentNotice(input.departmentId, members !== null));
     }
 
+    const mirror = await getMetMirrorService()?.lookupRows(page.objectIDs, ctx);
+    if (mirror && mirror.rows.length < page.objectIDs.length) {
+      notices.push(
+        missingMirrorRowsNotice(page.objectIDs.length - mirror.rows.length, mirror.rowsAsOf),
+      );
+    }
+
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
     ctx.enrich.echo(describeQuery(applied));
-    return page;
+    return mirror ? { ...page, rowsAsOf: mirror.rowsAsOf, rows: mirror.rows } : page;
   },
 
   format: (result) => {
@@ -546,6 +550,7 @@ export const metSearchCollections = tool('met_search_collections', {
       '',
       '**Object IDs:**',
       result.objectIDs.join(', '),
+      ...formatMirrorRows(result.rowsAsOf, result.rows),
     ];
     return [{ type: 'text', text: lines.join('\n') }];
   },

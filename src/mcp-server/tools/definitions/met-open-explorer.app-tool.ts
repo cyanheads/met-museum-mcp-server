@@ -3,6 +3,7 @@
  * @module mcp-server/tools/definitions/met-open-explorer.app-tool
  */
 import { appTool, z } from '@cyanheads/mcp-ts-core';
+import { hasValidExplorerTextFilters, omitBlankFilters } from '@/mcp-server/tools/blank-filters.js';
 import { metSearchCollections } from './met-search-collections.tool.js';
 
 const seed = metSearchCollections.input.omit({ limit: true, offset: true }).extend({
@@ -31,8 +32,7 @@ export const metOpenExplorer = appTool('met_open_explorer', {
       'Supply both dateBegin and dateEnd in chronological order, or omit both.',
     )
     .refine(
-      ({ q, medium, geoLocation }) =>
-        q?.trim() !== '' && medium?.trim() !== '' && (!geoLocation || !!geoLocation[0]?.trim()),
+      hasValidExplorerTextFilters,
       'Supply a nonblank keyword, medium or location, or omit the field.',
     ),
   output: z.object({
@@ -41,13 +41,19 @@ export const metOpenExplorer = appTool('met_open_explorer', {
       .describe('Tool the gallery calls for object IDs.'),
     seed: seed.describe('Arguments for that tool before paging.'),
   }),
-  handler(input) {
+  handler(input, ctx) {
+    const normalized = omitBlankFilters(input, 'met_open_explorer', ctx);
     if (
-      Object.entries(input).some(([key, value]) => key !== 'departmentId' && value !== undefined)
+      Object.entries(normalized).some(
+        ([key, value]) => key !== 'departmentId' && value !== undefined,
+      )
     ) {
-      return { tool: 'met_search_collections' as const, seed: { ...input, q: input.q ?? '*' } };
+      return {
+        tool: 'met_search_collections' as const,
+        seed: { ...normalized, q: normalized.q ?? '*' },
+      };
     }
-    return { tool: 'met_list_objects' as const, seed: input };
+    return { tool: 'met_list_objects' as const, seed: normalized };
   },
   format(result) {
     return [

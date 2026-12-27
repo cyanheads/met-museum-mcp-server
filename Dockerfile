@@ -10,7 +10,7 @@
 # build runs under QEMU, where bun >= 1.4 aborts with a JavaScriptCore allocator
 # assertion and fails the multi-arch push.
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.4 AS build
+FROM --platform=$BUILDPLATFORM oven/bun:1.5.0 AS build
 
 WORKDIR /usr/src/app
 
@@ -39,15 +39,15 @@ RUN bun run build
 #
 # Installs the production dependency tree for the target platform. Every step
 # here can run JavaScript — bunfig.toml's security scanner runs as a Bun
-# program, and so do the OTel and musl-prune scripts — so the stage runs on
-# $BUILDPLATFORM and cross-installs with `--os`/`--cpu`, which pick each
-# platform-specific optional dependency (native bindings such as DuckDB's) for
-# the target. Only `node_modules` leaves this stage.
+# program, and so does the OTel script — so the stage runs on $BUILDPLATFORM and
+# cross-installs with `--os`/`--cpu`/`--libc`, which pick each platform-specific
+# optional dependency (native bindings such as DuckDB's) for the target. Only
+# `node_modules` leaves this stage.
 #
 # A clean image rather than `FROM build`: the build stage's node_modules holds
 # devDependencies.
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.4 AS deps
+FROM --platform=$BUILDPLATFORM oven/bun:1.5.0 AS deps
 
 WORKDIR /usr/src/app
 
@@ -75,9 +75,11 @@ RUN case "$TARGETARCH" in \
 # Install only production dependencies, ignoring lifecycle scripts and the
 # framework's optional peer tiers. Runtime peers used by this server must be
 # declared directly in package.json.
+# `--libc=glibc` skips the musl build of any native dependency that publishes both;
+# the runtime image is Debian.
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --production --omit=peer --frozen-lockfile --ignore-scripts \
-      --os="$TARGETOS" --cpu="$(cat .bun-cpu)"
+      --os="$TARGETOS" --cpu="$(cat .bun-cpu)" --libc=glibc
 
 # Conditionally install OpenTelemetry optional peer dependencies (Tier 3).
 # Installed by default. Omit them for a leaner image at build time
@@ -88,17 +90,8 @@ COPY scripts/install-otel.ts ./scripts/
 ARG OTEL_ENABLED=true
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     if [ "$OTEL_ENABLED" = "true" ]; then \
-      bun scripts/install-otel.ts --os="$TARGETOS" --cpu="$(cat .bun-cpu)"; \
+      bun scripts/install-otel.ts --os="$TARGETOS" --cpu="$(cat .bun-cpu)" --libc=glibc; \
     fi
-
-# `--os`/`--cpu` have no libc counterpart, so a native dependency published in
-# glibc and musl variants (DuckDB's bindings, for one) installs both. The
-# runtime image is Debian (glibc) and never loads the musl copy; the script
-# deletes every package whose own `libc` admits only musl. It follows every
-# install, since a later `bun install` restores what it removes. A server on a
-# musl (Alpine) runtime image drops these two lines.
-COPY scripts/prune-musl-packages.ts ./scripts/
-RUN bun scripts/prune-musl-packages.ts
 
 # The seeded scanner served only the installs above; keep it out of the image.
 RUN rm -rf node_modules/@socketsecurity/bun-security-scanner
@@ -112,20 +105,12 @@ RUN rm -rf node_modules/@socketsecurity/bun-security-scanner
 # dependencies and build artifacts. Its only Bun invocations are HEALTHCHECK
 # and CMD, which run on the real target at container start.
 # ==============================================================================
-FROM oven/bun:1.4.4-slim AS production
+FROM oven/bun:1.5.0-slim AS production
 
 WORKDIR /usr/src/app
 
 # Set the environment to production for performance.
 ENV NODE_ENV=production
-
-# OCI image metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md)
-ARG APP_VERSION
-LABEL org.opencontainers.image.title="met-museum-mcp-server"
-LABEL org.opencontainers.image.description="Search the Metropolitan Museum of Art collection, browse it by department or update date, fetch full artwork records and open-access images via MCP. STDIO or Streamable HTTP."
-LABEL org.opencontainers.image.source="https://github.com/cyanheads/met-museum-mcp-server"
-LABEL org.opencontainers.image.licenses="Apache-2.0"
-LABEL org.opencontainers.image.version="${APP_VERSION}"
 
 # The manifest comes from the build context: the deps stage's copy was rewritten
 # by the OTel install, and the runtime reads only its name, version, and type.
@@ -135,6 +120,18 @@ COPY --from=deps /usr/src/app/node_modules ./node_modules
 # Copy the compiled application code from the build stage
 COPY --from=build /usr/src/app/dist ./dist
 COPY --from=build /usr/src/app/skills ./skills
+
+# Copy mirror lifecycle scripts. The shared context shim (_mirror-context.ts)
+# is imported by the three named scripts, so it must travel with them.
+COPY --from=build /usr/src/app/scripts/met-mirror-init.ts \
+                  /usr/src/app/scripts/met-mirror-refresh.ts \
+                  /usr/src/app/scripts/met-mirror-verify.ts \
+                  /usr/src/app/scripts/_mirror-context.ts \
+                  ./scripts/
+
+# Bun honors tsconfig `paths` at runtime — map `@/` to the compiled `./dist/`
+# so the .ts scripts resolve their alias imports against the build output.
+RUN echo '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./dist/*"]}}}' > tsconfig.json
 
 # The 'oven/bun' image already provides a non-root user named 'bun'.
 # We will use this existing user for enhanced security.
@@ -164,6 +161,24 @@ EXPOSE ${MCP_HTTP_PORT}
 # Health check — polls /healthz every 30s; no curl/wget needed
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD bun -e "fetch('http://localhost:' + (process.env.MCP_HTTP_PORT || 3010) + '/healthz').then(r => r.ok ? process.exit(0) : process.exit(1)).catch(() => process.exit(1))"
+
+# OCI image metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md)
+# The oven/bun base sets every one of these keys, so a key left out here would
+# describe Bun. The build args change with each release, and an ARG above a RUN
+# invalidates that step's cached layer, so they come last.
+#   docker build --build-arg APP_VERSION=<version> \
+#     --build-arg BUILD_DATE=<RFC 3339 time> --build-arg VCS_REF=<commit SHA> .
+ARG APP_VERSION
+ARG BUILD_DATE
+ARG VCS_REF
+LABEL org.opencontainers.image.title="met-museum-mcp-server"
+LABEL org.opencontainers.image.description="Search the Metropolitan Museum of Art collection, browse it by department or update date, fetch full artwork records and open-access images via MCP. STDIO or Streamable HTTP."
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+LABEL org.opencontainers.image.source="https://github.com/cyanheads/met-museum-mcp-server"
+LABEL org.opencontainers.image.url="https://github.com/cyanheads/met-museum-mcp-server"
+LABEL org.opencontainers.image.version="${APP_VERSION}"
+LABEL org.opencontainers.image.created="${BUILD_DATE}"
+LABEL org.opencontainers.image.revision="${VCS_REF}"
 
 # The command to start the server
 CMD ["bun", "run", "dist/index.js"]

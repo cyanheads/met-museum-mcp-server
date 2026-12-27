@@ -3,11 +3,21 @@
  * @module config/server-config
  */
 
-import { z } from '@cyanheads/mcp-ts-core';
+import { type InputHandlingOptions, z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
+import { validate as isValidCron } from 'node-cron';
 
 /** The largest delay a timer accepts; past it, the timer overflows and fires at once. */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/**
+ * Default schedule for automatic HTTP mirror refreshes: Mondays at 15:00 UTC,
+ * about two hours after the Met's weekly Monday Open Access CSV commit (~13:06 UTC).
+ */
+export const DEFAULT_MIRROR_REFRESH_CRON = '0 15 * * 1';
+
+/** Case-insensitive tokens that disable scheduled HTTP mirror refreshes. */
+const MIRROR_REFRESH_DISABLED = new Set(['off', 'false', 'disabled']);
 
 const ServerConfigSchema = z.object({
   baseUrl: z
@@ -46,6 +56,39 @@ const ServerConfigSchema = z.object({
     .describe(
       'Reads a limit above the 500-ID page on met_search_collections and met_list_objects as a 500-ID page, with a notice to continue from nextOffset, instead of rejecting it. False advertises and enforces 500 as the schema maximum.',
     ),
+  blankFiltersAsUnset: z
+    .stringbool()
+    .default(true)
+    .describe(
+      'Reads form-submitted blank optional filters ("", [], [""]) as unset on read-only tools instead of rejecting them. False restores strict rejection for blank optional filters.',
+    ),
+  mirrorPath: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      'Filesystem path to the local SQLite mirror of the Met Open Access CSV. When unset, the mirror is disabled and no SQLite file is opened or created.',
+    ),
+  mirrorRefreshCron: z
+    .string()
+    .trim()
+    .min(1)
+    .default(DEFAULT_MIRROR_REFRESH_CRON)
+    .transform((value, ctx) => {
+      if (MIRROR_REFRESH_DISABLED.has(value.toLowerCase())) return;
+      if (!isValidCron(value)) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Invalid cron expression "${value}". Pass a valid 5- or 6-field cron expression, or "off", "false", or "disabled" to disable scheduled HTTP mirror refresh.`,
+        });
+        return z.NEVER;
+      }
+      return value;
+    })
+    .describe(
+      'Cron schedule for automatic HTTP mirror refreshes (default "0 15 * * 1", Mondays 15:00 UTC). Set to "off", "false", or "disabled" to disable scheduled refreshes when MET_MIRROR_PATH is set. Ignored on stdio.',
+    ),
 });
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
@@ -69,6 +112,9 @@ export function getServerConfig(): ServerConfig {
     callDeadlineMs: 'MET_CALL_DEADLINE_MS',
     batchConcurrency: 'MET_BATCH_CONCURRENCY',
     clampLimits: 'MET_CLAMP_LIMITS',
+    blankFiltersAsUnset: 'MET_BLANK_FILTERS_AS_UNSET',
+    mirrorPath: 'MET_MIRROR_PATH',
+    mirrorRefreshCron: 'MET_MIRROR_REFRESH_CRON',
   });
   return _config;
 }
@@ -82,3 +128,14 @@ export function getServerConfig(): ServerConfig {
 export function activeServerConfig(): ServerConfig {
   return _config ?? SCHEMA_DEFAULTS;
 }
+
+/**
+ * Server-level input switches passed to `createApp({ input })` and
+ * `runToolContract(..., { input })`. Getter-backed so `blankAsUnset` reads
+ * `activeServerConfig()` on each call after `setup()`, never at module import.
+ */
+export const serverInputOptions: InputHandlingOptions = {
+  get blankAsUnset() {
+    return activeServerConfig().blankFiltersAsUnset;
+  },
+};
