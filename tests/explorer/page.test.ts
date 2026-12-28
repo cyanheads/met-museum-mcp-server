@@ -143,6 +143,8 @@ it('loads pages cleanly when met_search_collections and met_list_objects include
         objectName: 'Snuff bottle',
         artistPrefix: '',
         artistDisplayName: '',
+        artistSuffix: '',
+        artistRole: '',
         objectDate: '1821',
         accessionNumber: '14.40.559a, b',
         creditLine: 'Purchase,\nBequest of Benjamin Altman, 1913',

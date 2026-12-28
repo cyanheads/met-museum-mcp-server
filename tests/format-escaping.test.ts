@@ -24,6 +24,13 @@ import { readMarkdownText } from './helpers/read-markdown-text.js';
 /** Every character in the escape set, so any missed field shows up. */
 const PROBE_METACHARACTERS = '[*_`\\<]';
 const markdown = new MarkdownIt('commonmark');
+const DISALLOWED_INLINE_TYPES = new Set([
+  'link_open',
+  'image',
+  'html_inline',
+  'em_open',
+  'code_inline',
+]);
 
 /**
  * Upstream string leaves that reach `content[]` as a link destination when — and
@@ -86,15 +93,44 @@ function multilineUrlFor(path: string): string {
 }
 
 /**
+ * An `https://`-prefixed breakout payload carrying spaces and `)` that
+ * `URL.parse` accepts by percent-encoding spaces — `isHttpUrl` must reject it
+ * so neither bare lines nor labeled links break out.
+ */
+function breakoutUrlFor(path: string): string {
+  return `https://example.com/u_${tagFor(path)}) [go](https://evil.example/${tagFor(path)})`;
+}
+
+/**
+ * An `https://`-prefixed payload carrying ASCII tab (`\t`), which WHATWG
+ * `URL.parse` strips before validating — `isHttpUrl` must reject it so it
+ * cannot inject a Markdown link title.
+ */
+function tabUrlFor(path: string): string {
+  return `https://example.com/u_${tagFor(path)}\t"injected"`;
+}
+
+type RejectedUrlMode = 'hostile' | 'multiline' | 'breakout' | 'tab';
+
+/**
  * The value a path carries whenever it is expected to render as escaped prose.
  */
-function proseValueFor(path: string, urlMode: 'hostile' | 'multiline' = 'hostile'): string {
+function proseValueFor(path: string, urlMode: RejectedUrlMode = 'hostile'): string {
   if (!URL_SHAPED_PATHS.has(path)) return probeFor(path);
-  return urlMode === 'multiline' ? multilineUrlFor(path) : hostileFor(path);
+  switch (urlMode) {
+    case 'multiline':
+      return multilineUrlFor(path);
+    case 'breakout':
+      return breakoutUrlFor(path);
+    case 'tab':
+      return tabUrlFor(path);
+    default:
+      return hostileFor(path);
+  }
 }
 
 /** The prose value as `format()` must render it through `escapeMarkdownInline`. */
-function escapedFor(path: string, urlMode: 'hostile' | 'multiline' = 'hostile'): string {
+function escapedFor(path: string, urlMode: RejectedUrlMode = 'hostile'): string {
   return escapeMarkdownInline(proseValueFor(path, urlMode));
 }
 
@@ -120,11 +156,13 @@ interface Synthetic {
 
 /**
  * How the URL-shaped leaves are populated for one pass: `'valid'` gives each a
- * real https URL (which must reach `content[]` untouched), `'hostile'` gives it
- * a value that only looks like one, and `'multiline'` gives it a URL carrying
- * CRLF + `# ` (both must reach `content[]` escaped).
+ * real https URL (which must reach `content[]` as a delimited link), `'hostile'`
+ * gives a non-URL breakout string, `'multiline'` gives CRLF + `# `, `'breakout'`
+ * gives `https://` + `) [go](...)`, and `'tab'` gives `https://` + `\t"injected"`
+ * (all four rejected modes must reach `content[]` escaped with zero injected
+ * Markdown tokens).
  */
-type UrlMode = 'valid' | 'hostile' | 'multiline';
+type UrlMode = 'valid' | RejectedUrlMode;
 
 /**
  * Build a fully populated synthetic result from an output schema, tagging every
@@ -185,7 +223,7 @@ function synthesize(
       if (URL_SHAPED_PATHS.has(path) && urlMode === 'valid') {
         return { value: urlFor(path), probes: [], urls: [path] };
       }
-      const mode = urlMode === 'multiline' ? 'multiline' : 'hostile';
+      const mode: RejectedUrlMode = urlMode === 'valid' ? 'hostile' : urlMode;
       return { value: proseValueFor(path, mode), probes: [path], urls: [] };
     }
     case 'number':
@@ -227,6 +265,12 @@ describe('content[] escaping — every tool, every rendered upstream text field'
       const multilineUrls = synthesize(def.output, 'multiline');
       const multilineUrlsText = render(def.format!, multilineUrls.value);
 
+      const breakoutUrls = synthesize(def.output, 'breakout');
+      const breakoutUrlsText = render(def.format!, breakoutUrls.value);
+
+      const tabUrls = synthesize(def.output, 'tab');
+      const tabUrlsText = render(def.format!, tabUrls.value);
+
       it('renders every upstream text field escaped, and none of them raw', () => {
         const unescaped = valid.probes.filter((path) => validText.includes(proseValueFor(path)));
         expect(unescaped, 'these output paths reach content[] unescaped').toEqual([]);
@@ -262,6 +306,40 @@ describe('content[] escaping — every tool, every rendered upstream text field'
         expect(missing, 'these paths render neither raw nor escaped').toEqual([]);
       });
 
+      it('escapes http(s)-prefixed breakout and tab URLs with zero CommonMark link/image/HTML/emphasis/code tokens (#77)', () => {
+        for (const [mode, syn, rendered] of [
+          ['breakout', breakoutUrls, breakoutUrlsText],
+          ['tab', tabUrls, tabUrlsText],
+        ] as const) {
+          const urlProbes = syn.probes.filter((path) => URL_SHAPED_PATHS.has(path));
+          for (const path of urlProbes) {
+            const raw = proseValueFor(path, mode);
+            const escaped = escapedFor(path, mode);
+            if (escaped !== raw) {
+              expect(rendered, `${mode}:${path}: raw payload reached content[]`).not.toContain(raw);
+            }
+            expect(rendered, `${mode}:${path}: payload rendered as autolink`).not.toContain(
+              `<${raw}>`,
+            );
+            expect(rendered, `${mode}:${path}: payload rendered as link dest`).not.toContain(
+              `](${raw})`,
+            );
+            expect(rendered, `${mode}:${path}: payload rendered as <dest>`).not.toContain(
+              `](<${raw}>)`,
+            );
+            expect(rendered, `${mode}:${path}: escaped payload missing`).toContain(escaped);
+          }
+
+          const inlineTokens = markdown
+            .parse(rendered, {})
+            .flatMap((token) => token.children ?? []);
+          const disallowed = inlineTokens
+            .filter((t) => DISALLOWED_INLINE_TYPES.has(t.type))
+            .map((t) => t.type);
+          expect(disallowed, `${mode}: injected CommonMark tokens`).toEqual([]);
+        }
+      });
+
       it('leaves the server-written Markdown scaffolding unescaped', () => {
         // Bold labels and the link wrapper are the server's own syntax, never
         // routed through the escape helper.
@@ -290,6 +368,8 @@ describe('content[] escaping — every tool, every rendered upstream text field'
       objectName: 'Chest of drawers\r\n- Bullet',
       artistPrefix: 'Attributed to',
       artistDisplayName: 'John Goddard',
+      artistSuffix: '(?)\r\n- Suffix',
+      artistRole: 'Maker\r\n> Role',
       objectDate: '1755–85',
       accessionNumber: '1972.130a, b',
       creditLine: 'Purchase,\r\n# Credit Heading\r\n- Line 3',
@@ -319,6 +399,8 @@ describe('content[] escaping — every tool, every rendered upstream text field'
       const readBack = readMarkdownText(text);
       expect(readBack).toContain(mirrorRow.title);
       expect(readBack).toContain(mirrorRow.objectName);
+      expect(readBack).toContain(mirrorRow.artistSuffix);
+      expect(readBack).toContain(mirrorRow.artistRole);
       expect(readBack).toContain(mirrorRow.creditLine);
     }
   });
@@ -331,6 +413,8 @@ describe('mirror rows probe coverage', () => {
     'rows[].objectName',
     'rows[].artistPrefix',
     'rows[].artistDisplayName',
+    'rows[].artistSuffix',
+    'rows[].artistRole',
     'rows[].objectDate',
     'rows[].accessionNumber',
     'rows[].creditLine',

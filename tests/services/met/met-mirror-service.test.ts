@@ -13,10 +13,19 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { defineMirror, sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { schedulerService } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -31,57 +40,13 @@ import {
   STAGE_READ_PAGE_SQL,
   STALE_SNAPSHOT_IDS_SQL,
 } from '@/services/met/met-mirror-service.js';
-
-/**
- * Verbatim lines of the 11-row Met Open Access CSV sample (UTF-8 BOM prepended
- * and lines joined with CRLF when encoded below). Kept as LF TypeScript literals
- * so git/editor line-ending settings can never corrupt embedded CRLFs.
- */
-const REPRO_SAMPLE_LINES = [
-  'Object Number,Is Highlight,Is Timeline Work,Is Public Domain,Object ID,Gallery Number,Department,AccessionYear,Object Name,Title,Culture,Period,Dynasty,Reign,Portfolio,Constituent ID,Artist Role,Artist Prefix,Artist Display Name,Artist Display Bio,Artist Suffix,Artist Alpha Sort,Artist Nationality,Artist Begin Date,Artist End Date,Artist Gender,Artist ULAN URL,Artist Wikidata URL,Object Date,Object Begin Date,Object End Date,Medium,Dimensions,Credit Line,Geography Type,City,State,County,Country,Region,Subregion,Locale,Locus,Excavation,River,Classification,Rights and Reproduction,Link Resource,Object Wikidata URL,Metadata Date,Repository,Tags,Tags AAT URL,Tags Wikidata URL',
-  '1979.486.1,False,False,False,1,,The American Wing,1979,Coin,One-dollar Liberty Head Coin,,,,,,16429,Maker," ",James Barton Longacre,"American, Delaware County, Pennsylvania 1794–1869 Philadelphia, Pennsylvania"," ","Longacre, James Barton",American,1794      ,1869      ,,http://vocab.getty.edu/page/ulan/500011409,https://www.wikidata.org/wiki/Q3806459,1853,1853,1853,Gold,Dimensions unavailable,"Gift of Heinz L. Stoppelmann, 1979",,,,,,,,,,,,,,http://www.metmuseum.org/art/collection/search/1,,8/14/2024 4:52:51 AM,"Metropolitan Museum of Art, New York, NY",,,',
-  '"1972.130a, b",False,False,True,2020,753,The American Wing,1972,Chest of drawers,Chest of Drawers,American,,,,,136,Maker,Attributed to,John Goddard,1723/1724–1785," ","Goddard, John",American,1723      ,1785      ,,http://vocab.getty.edu/page/ulan/500008584,https://www.wikidata.org/wiki/Q62607058,1755–85,1755,1785,"Mahogany, white pine, chestnut",34 3/4 x 36 3/4 x 21 1/2 in. (88.3 x 93.3 x 54.6 cm),"Purchase, Emily Crane Chadbourne Bequest,',
-  'Gifts of Mrs. J. Amory Haskell and Mrs. Russell',
-  'Sage, by exchange, and The Sylmaris Collection,',
-  'Gift of George Coe Graves, by exchange, 1972",Made in,Newport,,,United States,,,,,,,,,http://www.metmuseum.org/art/collection/search/2020,https://www.wikidata.org/wiki/Q116371818,11/21/2025 10:05:27 AM,"Metropolitan Museum of Art, New York, NY",,,',
-  '"39.65.54a, b",False,True,False,11492,765,The American Wing,1939,Sculpture,A Chief of the Multnomah Tribe,American,,,,,1620874361,Artist|Founder," |Cast by",Hermon Atkins MacNeil|Roman Bronze Works,"American, Everett, Massachusetts 1866–1947 Queens, New York| "," | ","MacNeil, Hermon Atkins|Roman Bronze Works",American| ,1866      |          ,1947      |          ,|,http://vocab.getty.edu/page/ulan/500027891|,https://www.wikidata.org/wiki/Q610214|,1903; cast ca.1907,1903,1907,Bronze,37 x 10 x 10 1/4 in. (94 x 25.4 x 26 cm),"Bequest of Jacob Ruppert, 1939",,,,,,,,,,,,,,http://www.metmuseum.org/art/collection/search/11492,https://www.wikidata.org/wiki/Q83559781,1/14/2026 4:51:02 AM,"Metropolitan Museum of Art, New York, NY",Bow and Arrow|Men," |http://vocab.getty.edu/page/aat/300025928",https://www.wikidata.org/wiki/Q19827042|https://www.wikidata.org/wiki/Q8441',
-  '91.1.800,False,False,True,21814,,Arms and Armor,1891,Sword guard (Tsuba),Sword guard (&lt;i&gt;Tsuba&lt;/i&gt;) Depicting Bodhidharma (達磨図鐔),Japanese,,,,,,,,,,,,,,,,,,18th century,1701,1800,"Iron, gold, silver",D. 3 1/4 in. (8.3 cm); thickness 9/16 in. (1.4 cm); Wt. 8.9 oz. (252.3 g),"Edward C. Moore Collection, Bequest of Edward C. Moore, 1891",,,,,,,,,,,,Sword Furniture-Tsuba,,http://www.metmuseum.org/art/collection/search/21814,,10/6/2025 4:51:04 AM,"Metropolitan Museum of Art, New York, NY",Men,http://vocab.getty.edu/page/aat/300025928,https://www.wikidata.org/wiki/Q8441',
-  '"14.40.559a, b",False,False,True,41318,,Asian Art,1914,Snuff bottle,,China,"Qing dynasty (1644–1911), Daoguang mark and period (1821–50)",,,,,,,,,,,,,,,,,,1821,1850,"Porcelain with overglazed enamel colors, ivory stopper",H. 2 1/2 in. (6.4 cm),"Bequest of Benjamin Altman, 1913",,,,,,,,,,,,Snuff Bottles,,http://www.metmuseum.org/art/collection/search/41318,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Ducks|Lotuses,http://vocab.getty.edu/page/aat/300250047|http://vocab.getty.edu/page/aat/300375570,https://www.wikidata.org/wiki/Q3736439|https://www.wikidata.org/wiki/Q3645698',
-  '53.60.14,False,False,True,70993,,Asian Art,1953,Rank badge,흉배 _조선|胸背  朝鮮|Civil-Official Hyungbae (Rank Badge),Korea,Joseon dynasty (1392–1910),,,,,,,,,,,,,,,,,late 19th century,1867,1899,Silk embroidery on silk damask,8 1/2 x 8 in. (21.59 x 20.32 cm),"Seymour Fund, 1953",,,,,,,,,,,,Textiles-Embroidered,,http://www.metmuseum.org/art/collection/search/70993,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Cranes,http://vocab.getty.edu/page/aat/300254555,https://www.wikidata.org/wiki/Q25365',
-  '14.40.675,True,True,True,192716,604,European Sculpture and Decorative Arts,1914,Relief,Madonna and Child with Angels,"Italian, Florence",,,,,16505,Artist," ",Antonio Rossellino,"Italian, Settignano 1427–ca. 1479 Florence"," ","Rossellino, Antonio",Italian,1427      ,1479      ,,http://vocab.getty.edu/page/ulan/500002855,https://www.wikidata.org/wiki/Q256079,ca. 1455–60,1450,1465,Marble with gilt details on halo and dress,"Overall (confirmed): H. 28 7/8 x W. 21 1/8 in., 90lb. (73.3 x 53.7 cm, 40.8237kg);',
-  'Framed: H. 55 5/8 x W. 35 3/4 x D. 6 in., 145lb. (141.3 x 90.8 x 15.2 cm)","Bequest of Benjamin Altman, 1913",,,,,,,,,,,,Sculpture,,http://www.metmuseum.org/art/collection/search/192716,https://www.wikidata.org/wiki/Q29383525,4/2/2025 4:52:28 AM,"Metropolitan Museum of Art, New York, NY",Infants|Women|Angels|Madonna and Child,http://vocab.getty.edu/page/aat/300189561|http://vocab.getty.edu/page/aat/300025943|http://vocab.getty.edu/page/aat/300379004|http://vocab.getty.edu/page/ia/901000052,https://www.wikidata.org/wiki/Q998|https://www.wikidata.org/wiki/Q467|https://www.wikidata.org/wiki/Q235113|https://www.wikidata.org/wiki/Q9309699',
-  '1979.206.193,False,True,False,312398,341,"Arts of Africa, Oceania, and the Americas",1979,Male figure,Made&ouml; (ambivalent spirit) altar figure,Senufo peoples,,,,,21915,Artist," ",Senufo artist," "," ",Senufo artist," ","          ","          ",,,,late 19th–mid-20th century,1870,1960,"Wood, pigment",H. 23 3/4 in. × W. 5 1/2 in. × D. 5 in. (60.3 × 14 × 12.7 cm),"The Michael C. Rockefeller Memorial Collection, Bequest of Nelson A. Rockefeller, 1979",,Korhogo,,,Côte d\'Ivoire,,,,,,Bandama River,Wood-Sculpture,,http://www.metmuseum.org/art/collection/search/312398,,12/20/2025 4:50:39 AM,"Metropolitan Museum of Art, New York, NY",Men,http://vocab.getty.edu/page/aat/300025928,https://www.wikidata.org/wiki/Q8441',
-  '60.71.14,False,False,True,437403,,European Paintings,1960,Painting,Christ and the Woman of Samaria,,,,,,16229,Artist,Style of,Rembrandt,"Dutch, ca. 1655"," ",Rembrandt,Dutch,1606      ,1669      ,,http://vocab.getty.edu/page/ulan/500011051,https://www.wikidata.org/wiki/Q5598,,1650,1660,Oil on wood,25 x 19 1/4 in. (63.5 x 48.9 cm),"Bequest of Lillian S. Timken, 1959",,,,,,,,,,,,Paintings,,http://www.metmuseum.org/art/collection/search/437403,https://www.wikidata.org/wiki/Q19905093,9/17/2025 4:49:46 AM,"Metropolitan Museum of Art, New York, NY",Men|Women|Christ,http://vocab.getty.edu/page/aat/300025928|http://vocab.getty.edu/page/aat/300025943|http://vocab.getty.edu/page/ia/901000087,https://www.wikidata.org/wiki/Q8441|https://www.wikidata.org/wiki/Q467|https://www.wikidata.org/wiki/Q642420',
-  '08.200.6,False,False,True,544141,108,Egyptian Art,1908,"Relief, temple of Amenemhat I",Lintel depicting Horus offering an &lt;em&gt;ankh&lt;/em&gt; sign to the Horus name of King Amenemhat I,,Middle Kingdom,Dynasty 12,reign of Amenemhat I -Senwosret I,,,,,,,,,,,,,,,ca. 1981–1952 BCE,-1986,-1947,"Limestone, paint","H. 61 × W. 96.5 × D. 13.3 cm, 182.3 kg (24 × 38 × 5 1/4 in., 402 lb.)","Rogers Fund, 1908",From,,,,Egypt,Memphite Region,Lisht North,Pyramid Temple of Amenemhat I,re-used in foundation,"MMA excavations, 1907–08",,,,http://www.metmuseum.org/art/collection/search/544141,https://www.wikidata.org/wiki/Q116249517,7/25/2026 4:56:29 AM,"Metropolitan Museum of Art, New York, NY",Horus,http://vocab.getty.edu/page/ia/901001076,https://www.wikidata.org/wiki/Q84122',
-  '60.598.69,False,False,False,984631,,Drawings and Prints,1960,Print,Salutation (The Annunciation),,,,,,90239161652739176895,Engraver|Artist|Draftsman|Publisher," |After|After intermediary draftsman| ",Valentine Green|Federico Barocci|Josiah Boydell|John Boydell,"British, Salford 1739–1813 London|Italian, Urbino ca. 1535–1612 Urbino|British, Hawarden, Flintshire 1752–1817 Middlesex|British, Dorrington, Shropshire 1720–1804 London"," | | | ","Green, Valentine|Barocci, Federico|Boydell, Josiah|Boydell, John",British|Italian|British|British,1739      |1535      |1752      |1720      ,1813      |1612      |1817      |1804      ,|||,http://vocab.getty.edu/page/ulan/500021991|http://vocab.getty.edu/page/ulan/500115210|http://vocab.getty.edu/page/ulan/500000714|http://vocab.getty.edu/page/ulan/500000875,https://www.wikidata.org/wiki/Q5770067|https://www.wikidata.org/wiki/Q316731|https://www.wikidata.org/wiki/Q6290431|https://www.wikidata.org/wiki/Q321419,"November 17, 1778",1778,1778,Mezzotint,Sheet: 24 1/4 × 18 in. (61.6 × 45.7 cm),"Bequest of Julia H. Manges, in memory of her husband, Dr. Morris Manges, 1960",,,,,,,,,,,,Prints,,http://www.metmuseum.org/art/collection/search/984631,,12/19/2026 4:57:40 AM,"Metropolitan Museum of Art, New York, NY",,,',
-] as const;
-
-const REPRO_SAMPLE_BYTES = Buffer.from(`\uFEFF${REPRO_SAMPLE_LINES.join('\r\n')}\r\n`, 'utf8');
-
-function encodeCsvLines(lines: readonly string[]): Buffer {
-  return Buffer.from(`\uFEFF${lines.join('\r\n')}\r\n`, 'utf8');
-}
-
-function makeLfsPointer(csvBytes: Uint8Array): { oid: string; pointer: string; size: number } {
-  const oid = `sha256:${createHash('sha256').update(csvBytes).digest('hex')}`;
-  const size = csvBytes.byteLength;
-  const pointer = `version https://git-lfs.github.com/spec/v1\noid ${oid}\nsize ${size}\n`;
-  return { oid, size, pointer };
-}
-
-function makeAtomXml(commitIsoUtc: string): string {
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<feed xmlns="http://www.w3.org/2005/Atom">',
-    `  <updated>${commitIsoUtc}</updated>`,
-    '  <entry>',
-    '    <id>tag:github.com,2008:Grit::Commit/45c700be</id>',
-    `    <updated>${commitIsoUtc}</updated>`,
-    '    <title>Update MetObjects.csv</title>',
-    '  </entry>',
-    '</feed>',
-  ].join('\n');
-}
+import {
+  encodeCsvLines,
+  makeAtomXml,
+  makeLfsPointer,
+  REPRO_SAMPLE_BYTES,
+  REPRO_SAMPLE_LINES,
+} from '../../helpers/mirror-fixture.js';
 
 const TEST_URLS = {
   lfsPointerUrl: 'https://raw.example.test/metmuseum/openaccess/master/MetObjects.csv',
@@ -306,13 +271,15 @@ describe('MetMirrorService against real SQLite', () => {
       expect(() => MetMirrorRowSchema.parse(row)).not.toThrow();
     }
 
-    // Row 1: "Object Number" -> accessionNumber, single-space Artist Prefix -> ""
+    // Row 1: "Object Number" -> accessionNumber, single-space Artist Prefix/Suffix -> ""
     expect(byId.get(1)).toEqual({
       objectID: 1,
       title: 'One-dollar Liberty Head Coin',
       objectName: 'Coin',
       artistPrefix: '',
       artistDisplayName: 'James Barton Longacre',
+      artistSuffix: '',
+      artistRole: 'Maker',
       objectDate: '1853',
       accessionNumber: '1979.486.1',
       creditLine: 'Gift of Heinz L. Stoppelmann, 1979',
@@ -327,6 +294,8 @@ describe('MetMirrorService against real SQLite', () => {
       objectName: 'Chest of drawers',
       artistPrefix: 'Attributed to',
       artistDisplayName: 'John Goddard',
+      artistSuffix: '',
+      artistRole: 'Maker',
       objectDate: '1755–85',
       accessionNumber: '1972.130a, b',
       creditLine:
@@ -340,6 +309,8 @@ describe('MetMirrorService against real SQLite', () => {
       objectID: 11492,
       artistPrefix: '',
       artistDisplayName: 'Hermon Atkins MacNeil',
+      artistSuffix: '',
+      artistRole: 'Artist',
       accessionNumber: '39.65.54a, b',
       GalleryNumber: '765',
       isPublicDomain: false,
@@ -353,14 +324,14 @@ describe('MetMirrorService against real SQLite', () => {
       objectID: 41318,
       title: null,
       objectName: 'Snuff bottle',
+      artistSuffix: '',
+      artistRole: '',
       creditLine: 'Bequest of Benjamin Altman, 1913',
       isPublicDomain: true,
     });
 
-    // Row 70993: '|'-joined Asian Art title preserved as non-null string
-    expect(byId.get(70993)?.title).toBe(
-      '흉배 _조선|胸背  朝鮮|Civil-Official Hyungbae (Rank Badge)',
-    );
+    // Row 70993: '|'-joined Asian Art title reduced to final English segment (#81)
+    expect(byId.get(70993)?.title).toBe('Civil-Official Hyungbae (Rank Badge)');
 
     // Row 192716: literal " " Artist Prefix -> ""
     expect(byId.get(192716)).toMatchObject({
@@ -369,6 +340,8 @@ describe('MetMirrorService against real SQLite', () => {
       objectName: 'Relief',
       artistPrefix: '',
       artistDisplayName: 'Antonio Rossellino',
+      artistSuffix: '',
+      artistRole: 'Artist',
       accessionNumber: '14.40.675',
       GalleryNumber: '604',
       isPublicDomain: true,
@@ -381,6 +354,8 @@ describe('MetMirrorService against real SQLite', () => {
     expect(byId.get(437403)).toMatchObject({
       artistPrefix: 'Style of',
       artistDisplayName: 'Rembrandt',
+      artistSuffix: '',
+      artistRole: 'Artist',
     });
 
     // Row 544141: entity-encoded &lt;em&gt;ankh&lt;/em&gt; stripped
@@ -388,10 +363,12 @@ describe('MetMirrorService against real SQLite', () => {
       'Lintel depicting Horus offering an ankh sign to the Horus name of King Amenemhat I',
     );
 
-    // Row 984631: multi-artist " |After|..." -> "" and lead artist "Valentine Green"
+    // Row 984631: multi-artist " |After|..." -> "" and lead artist "Valentine Green" (Engraver)
     expect(byId.get(984631)).toMatchObject({
       artistPrefix: '',
       artistDisplayName: 'Valentine Green',
+      artistSuffix: '',
+      artistRole: 'Engraver',
       isPublicDomain: false,
     });
 
@@ -1125,13 +1102,34 @@ describe('MetMirrorService against real SQLite', () => {
     expect(warnSpy).not.toHaveBeenCalled();
 
     // Sibling CLI script mirror:verify also reports ok: false and leaves the 0-byte file untouched.
-    const verifyResult = await new Promise<{ exitCode: number | null; stdout: string }>(
+    const verifiedEmpty = await runVerifyCli(emptyPath);
+    expect(verifiedEmpty.exitCode).toBe(1);
+    expect(verifiedEmpty.payload.ok).toBe(false);
+    expect(verifiedEmpty.payload.exists).toBe(true);
+    expect(statSync(emptyPath).size).toBe(0);
+  }, 15_000);
+
+  /** Spawn `scripts/met-mirror-verify.ts` against `targetPath` and parse its JSON stdout. */
+  async function runVerifyCli(targetPath: string): Promise<{
+    exitCode: number | null;
+    payload: {
+      checkpoint: string | null;
+      exists: boolean | null;
+      integrity: { ok: boolean; results: string[] };
+      ok: boolean;
+      path: string;
+      ready: boolean;
+      rowsAsOf: string | null;
+      total: number;
+    };
+  }> {
+    const result = await new Promise<{ exitCode: number | null; stdout: string }>(
       (resolveVerify, rejectVerify) => {
         const child = spawn('bun', ['run', 'scripts/met-mirror-verify.ts'], {
           cwd: process.cwd(),
           env: {
             ...process.env,
-            MET_MIRROR_PATH: emptyPath,
+            MET_MIRROR_PATH: targetPath,
             MCP_LOG_LEVEL: 'error',
           },
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -1145,10 +1143,623 @@ describe('MetMirrorService against real SQLite', () => {
         child.once('close', (exitCode) => resolveVerify({ exitCode, stdout }));
       },
     );
-    expect(verifyResult.exitCode).toBe(1);
-    const parsedVerify = JSON.parse(verifyResult.stdout) as { ok: boolean; exists: boolean };
-    expect(parsedVerify.ok).toBe(false);
-    expect(parsedVerify.exists).toBe(true);
-    expect(statSync(emptyPath).size).toBe(0);
+    return {
+      exitCode: result.exitCode,
+      payload: JSON.parse(result.stdout),
+    };
+  }
+
+  /**
+   * Verbatim real rows from MetObjects.csv (2026-12-28) covering #80 (all non-maker
+   * slot-0 roles, deep skip depth, all-excluded fallback, non-skipped Patron, suffixes)
+   * and #81 (blank titles, 1/2/3-pipe Asian Art titles, trailing whitespace, literal "|"
+   * in non-Asian departments).
+   */
+  const REAL_ISSUE_80_81_CSV_LINES = [
+    REPRO_SAMPLE_LINES[0],
+    '2014.762,False,False,True,650142,,Drawings and Prints,2014,Drawing,Allegory of the Course of Human Life (Choosing Virtue),,,,,,16263616248,Former Attribution|Artist," | ","Paolo Veronese (Paolo Caliari)|Jan van der Straet, called Stradanus","Italian, Verona 1528–1588 Venice|Netherlandish, Bruges 1523–1605 Florence"," | ","Veronese, Paolo (Paolo Caliari)|Straet, Jan van der, called Stradanus",Italian|Netherlandish,1528      |1523      ,1588      |1605      ,|,http://vocab.getty.edu/page/ulan/500021218|http://vocab.getty.edu/page/ulan/500011304,https://www.wikidata.org/wiki/Q9440|https://www.wikidata.org/wiki/Q143595,1570 or before,1570,1570,"Pen and brown ink, brush and brown wash, with heightening in opaque white; framing lines in pen and brown ink, by the artist",Sheet: 8 1/2 × 11 3/4 in. (21.6 × 29.8 cm),"Acquisitions Fund, 2014",,,,,,,,,,,,Drawings,,http://www.metmuseum.org/art/collection/search/650142,,9/27/2025 4:50:39 AM,"Metropolitan Museum of Art, New York, NY",,,',
+    '67.797.34,False,False,False,422435,,Drawings and Prints,1967,Print,"Adam and Eve (Labour: When Adam Delved and Eve Span, Who Was Then the Gentleman?)",,,,,,690011617299674,Former Attribution|Artist|Artist," |After| ",Walter Crane|Sir Edward Burne-Jones|Carl Hentschel,"British, Liverpool 1845–1915 Horsham|British, Birmingham 1833–1898 Fulham|British, active 1890s"," | | ","Crane, Walter|Burne-Jones, Edward, Sir|Hentschel, Carl",British|British|British,1845      |1833      |1850      ,1915      |1898      |1920      ,||,http://vocab.getty.edu/page/ulan/500014587|http://vocab.getty.edu/page/ulan/500001381|http://vocab.getty.edu/page/ulan/500475837,https://www.wikidata.org/wiki/Q660917|https://www.wikidata.org/wiki/Q216406|https://www.wikidata.org/wiki/Q98153068,1895 or later,1895,1895,Photorelief reproduction of a woodcut; proof,Image: 13 3/8 × 11 7/16 in. (34 × 29 cm),"The Elisha Whittelsey Collection, The Elisha Whittelsey Fund, 1967",,,,,,,,,,,,Prints,,http://www.metmuseum.org/art/collection/search/422435,,10/22/2026 4:59:52 AM,"Metropolitan Museum of Art, New York, NY",,,',
+    '58.549.107,False,False,True,651955,,Drawings and Prints,1958,Print,"Mary, Queen of Scots",,,,,,6934516427616508,Sitter|Artist|Artist," | |After","Mary, Queen of Scots|Francesco Bartolozzi|William Hogarth","British, Linlithgow 1542–1587 Fotheringhay|Italian, Florence 1728–1815 Lisbon|British, London 1697–1764 London"," | | ","Mary Queen of Scots|Bartolozzi, Francesco|Hogarth, William",Scottish|Italian|British,1542      |1728      |1697      ,1587      |1815      |1764      ,||,(not assigned)|http://vocab.getty.edu/page/ulan/500032318|http://vocab.getty.edu/page/ulan/500004242,https://www.wikidata.org/wiki/Q131412|https://www.wikidata.org/wiki/Q734889|https://www.wikidata.org/wiki/Q171344,"January 12, 1803",1803,1803,Stipple engraving; fifth state of five,Sheet: 8 7/16 × 6 11/16 in. (21.5 × 17 cm),"Gift of Susan Dwight Bliss, 1958",,London,,,,,,,,,,Prints,,http://www.metmuseum.org/art/collection/search/651955,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Queens|Portraits|Mary Queen of Scots,http://vocab.getty.edu/page/aat/300025483|http://vocab.getty.edu/page/aat/300015637|http://vocab.getty.edu/page/ulan/500220567,https://www.wikidata.org/wiki/Q16511993|https://www.wikidata.org/wiki/Q134307|https://www.wikidata.org/wiki/Q131412',
+    '50.602.212,False,False,True,825575,,Drawings and Prints,1950,Print,The last words of Marie Antoinette (Dernières Paroles de Marie Antoinette),,,,,,1663629457,Subject|Artist," | ","Marie Antoinette, Queen of France|J. Pelicier","French (born Austria), Vienna 1755–1792 Paris|French, active 18th century"," | ","Marie Antoinette, Queen of France|Pelicier, J.","French, born Austria|French",1755      |0018      ,1792      |0018      ,|,http://vocab.getty.edu/page/ulan/500122363|,https://www.wikidata.org/wiki/Q47365|,1794–1815,1794,1815,Hand-colored etching,"Plate: 12 11/16 × 11 5/16 in. (32.2 × 28.8 cm)\r\nSheet: 17 11/16 in. × 12 in. (45 × 30.5 cm)","The Glenn Tilley Morse Collection, Bequest of Glenn Tilley Morse, 1950",,,,,,,,,,,,Prints,,http://www.metmuseum.org/art/collection/search/825575,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Marie Antoinette|Queens|Women,http://vocab.getty.edu/page/ulan/500122363|http://vocab.getty.edu/page/aat/300025483|http://vocab.getty.edu/page/aat/300025943,https://www.wikidata.org/wiki/Q47365|https://www.wikidata.org/wiki/Q16511993|https://www.wikidata.org/wiki/Q467',
+    '1999.246.71,False,False,False,282820,,Photographs,1999,Photograph,"[Walker Evans Seated at Breakfast Table, Curtain Draped on Head, New York City]",,,,,,1618695485,Person in Photograph|Artist," | ",Walker Evans|Helen Levitt,"American, St. Louis, Missouri 1903–1975 New Haven, Connecticut|American, 1913–2009"," | ","Evans, Walker|Levitt, Helen",American|American,1903      |1913      ,1975      |2009      ,|Female,http://vocab.getty.edu/page/ulan/500012076|http://vocab.getty.edu/page/ulan/500059803,https://www.wikidata.org/wiki/Q363308|https://www.wikidata.org/wiki/Q242849,ca. 1940,1938,1941,Gelatin silver print,10.8 x 7.4 cm (4 1/4 x 2 15/16 in.),"Anonymous Gift, 1999",,,,,,,,,,,,Photographs,© Estate of Helen Levitt,http://www.metmuseum.org/art/collection/search/282820,https://www.wikidata.org/wiki/Q98823368,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Food|Men|Dining,http://vocab.getty.edu/page/aat/300254496|http://vocab.getty.edu/page/aat/300025928|http://vocab.getty.edu/page/aat/300379052,https://www.wikidata.org/wiki/Q2095|https://www.wikidata.org/wiki/Q8441|https://www.wikidata.org/wiki/Q661199',
+    '65.639.33,False,False,True,341362,,Drawings and Prints,1965,Drawing,Flutist,,,,,,16145112973,Dedicatee|Artist," | ",Samuel Putnam Avery Sr.|Charles-Edouard Delort,"American, New York 1822–1904 New York|French, Nîmes 1841–1895 Saint-Eugène"," | ","Avery, Samuel Putnam, Sr.|Delort, Charles-Edouard",American|French,1822      |1841      ,1904      |1895      ,|,http://vocab.getty.edu/page/ulan/500313673|http://vocab.getty.edu/page/ulan/500095072,https://www.wikidata.org/wiki/Q3819081|https://www.wikidata.org/wiki/Q263693,1880,1880,1880,Pen and black ink,6 7/8 x 4 9/16 in.  (17.4 x 11.6 cm),"Gift of Emma Avery Welcher and Amy Ogden Welcher, 1965",,,,,,,,,,,,Drawings,,http://www.metmuseum.org/art/collection/search/341362,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Men|Flutes|Musicians,http://vocab.getty.edu/page/aat/300025928|http://vocab.getty.edu/page/aat/300042513|http://vocab.getty.edu/page/aat/300025666,https://www.wikidata.org/wiki/Q8441|https://www.wikidata.org/wiki/Q11405|https://www.wikidata.org/wiki/Q639669',
+    '65.641,False,False,False,345205,,Drawings and Prints,1965,Book,"The Life of John James Audobon, the Naturalist",,,,,,161635772177721877219164576772217852921237,Subject of book|Editor|Author|Publisher|Artist|Engraver|Author|Engraver," | |Introduction by| |Frontispiece after|Frontispiece engraved by| |or frontispiece engraved by","John James Audubon|Lucy Audubon|James Grant Wilson|G. P. Putnam, New York|Henry Inman|Henry Bryan Hall, Sr.|Robert Williams Buchanan|Henry Bryan Hall, Jr.","American (born Haiti), Les Cayes (Saint-Domingue) 1785–1851 New York|American, 1788–1874|American, 1832–1914| |American, Utica, New York 1801–1846 New York|American (born England), London 1808–1884 Morrisania, Bronx, New York|British (Scottish), Caverswall, Staffordshire 1841–1901 Streatham, London|American (born England), London 1839–1913 New York"," | | | | | | | ","Audubon, John James|Audubon, Lucy|Wilson, James Grant|Putnam, G. P.|Inman, Henry|Hall, Henry Bryan Sr.|Buchanan, Robert Williams|Hall, Henry Bryan Jr.","American, born Haiti|American|American|American|American|American, born England|British, Scottish|American, born England",1785      |1788      |1832      |1848      |1801      |1808      |1841      |1839      ,1851      |1874      |1914      |2999      |1846      |1884      |1901      |1913      ,|||||||,http://vocab.getty.edu/page/ulan/500016578|(not assigned)|(not assigned)||http://vocab.getty.edu/page/ulan/500021656|(not assigned)|(not assigned)|(not assigned),https://www.wikidata.org/wiki/Q182882|https://www.wikidata.org/wiki/Q51861749|https://www.wikidata.org/wiki/Q12975453||https://www.wikidata.org/wiki/Q3132855|https://www.wikidata.org/wiki/Q5718777|https://www.wikidata.org/wiki/Q5589250|https://www.wikidata.org/wiki/Q21168862,1871,1871,1871,Illustrations: engraving,7 11/16 x 5 1/2 in. (19.5 x 14 cm),"Gift of Martin Leifer, 1965",,New York,,,,,,,,,,Books,,http://www.metmuseum.org/art/collection/search/345205,,10/21/2024 4:54:33 AM,"Metropolitan Museum of Art, New York, NY",,,',
+    '"64.164.207a, b",False,False,True,204303,,The American Wing,1964,Statuette,Mary (from a nativity),Ecuadoran,,,,,3753,Former Attribution," ",Caspicara (Manuel Chil)," "," ",Caspicara," ","          ","          ",,http://vocab.getty.edu/page/ulan/500117413,https://www.wikidata.org/wiki/Q16859266,18th century,1700,1799,"Wood, polychromed and gilded; glass eyes; metal halo",H. 5 in. (12.7 cm.),"Gift of Loretta Hines Howard, 1964",Made in|Formerly considered made in,Quito (?),,,Ecuador|Ecuador,,,,,,,,,http://www.metmuseum.org/art/collection/search/204303,https://www.wikidata.org/wiki/Q116374026,3/31/2026 9:41:00 AM,"Metropolitan Museum of Art, New York, NY",Virgin Mary,http://vocab.getty.edu/page/ia/901000032,https://www.wikidata.org/wiki/Q345',
+    '24.90.1944,False,False,False,368512,,Drawings and Prints,1924,Book,"The Polyanthos, Vol. V",,,,,,9446194462944639446,Sitter|Sitter|Sitter|Sitter," | | | ","Reverend Samuel Stillman, D.D.|General William Eaton|Suliman Mellimelni|Caleb Strong","American, Philadelphia, Pennsylvania, 1737–1807|American, Woodstock, Connecticut 1764–1811|Tunisian, active 19th century|American, 1745–1819"," | | | ","Stillman, Samuel, Reverend|Eaton, William General|Mellimelni, Suliman|Strong, Caleb",American|American|Tunisian|American,1737      |1764      |0019      |1745      ,1807      |1811      |0019      |1819      ,|||,|||,|||,1806,1806,1806,Illustrations: engraving,5 1/2 x 3 9/16 in. (14 x 9 cm),"Bequest of Charles Allen Munn, 1924",,,,,,,,,,,,Books,,http://www.metmuseum.org/art/collection/search/368512,,11/14/2020 4:40:04 AM,"Metropolitan Museum of Art, New York, NY",,,',
+    '1977.595,False,False,False,357032,,Drawings and Prints,1977,Print,La Famille Impériale,,,,,,1632271632258741187412163223163226163222874161632248742,Sitter|Sitter|Sitter|Sitter|Sitter|Sitter|Sitter|Sitter|Sitter|Artist," | | | | | | | | | ",Napoleon I|Louis Bonaparte|Laetitia Bonaparte|Eugène Rose de Bauharnais|Joseph Bonaparte|Lucien Bonaparte|Jerôme Bonaparte|Marie-Louise Bonaparte|Joséphine Bonaparte|François Georgin,"French, Ajaccio 1769–1821 St. Helena|French, 1778–1846|French, 1804–1872|French, 1781–1824|French, 1768–1844|French, 1775–1840|French, 1784–1860|Austrian, Vienna 1791–1847 Parma, Italy|French, Trois-Îlets, Martinique 1763–1814 Malmaison|French, 1801–1863"," | | | | | | | | | ","Napoleon I|Bonaparte, Louis|Bonaparte, Laetitia|Bauharnais, Eugène|Bonaparte, Joseph|Bonaparte, Lucien|Bonaparte, Jerôme|Bonaparte, Marie-Louise|Bonaparte, Joséphine|Georgin, François",French|French|French|French|French|French|French|Austrian|French|French,1769      |1778      |1804      |1781      |1768      |1775      |1784      |1791      |1763      |1801      ,1821      |1846      |1872      |1824      |1844      |1840      |1860      |1847      |1814      |1863      ,|||||||||,http://vocab.getty.edu/page/ulan/500434783|http://vocab.getty.edu/page/ulan/500438506|||http://vocab.getty.edu/page/ulan/500211875|http://vocab.getty.edu/page/ulan/500434786|||(not assigned)|http://vocab.getty.edu/page/ulan/500041153,https://www.wikidata.org/wiki/Q517|https://www.wikidata.org/wiki/Q7729|||https://www.wikidata.org/wiki/Q7726|https://www.wikidata.org/wiki/Q151098|||https://www.wikidata.org/wiki/Q171480|https://www.wikidata.org/wiki/Q52063671,April 1831,1831,1831,Lithograph with color added,sheet: 23 15/16 x 16 3/8 in. (60.8 x 41.6 cm),"Gift of Harvey Smith, 1977",,,,,,,,,,,,Prints,,http://www.metmuseum.org/art/collection/search/357032,,11/14/2020 4:40:04 AM,"Metropolitan Museum of Art, New York, NY",,,',
+    '2009.59.1,False,False,True,456947,,Islamic Art,2009,Sitara,"Sitara, Interior Door Curtain of the Ka\'ba",,,,,,19688120393,Patron|Workshop director," |Workshop of",Sultan Abdülhamid II|Warshat al-Khurunfish," | ","(r. 1876–1909)|, overseen by \'Abbas Hilmi Pasha, governor of Egypt",Abdülhamid II Sultan|Warshat al-Khurunfish,Ottoman Turkish|Egyptian,1842      |          ,1918      |          ,|,|,|,dated 1315 AH/1897–98 CE,1897,1899,Silk; embroidered with heavy silver and silver-gilt thread with additional colored silk panels,"H. 110 1/2 in. (280.7 cm)\r\nW. 63 in. (160 cm)","Gift of Professor Maan Z. Madina, in memory of his mother, Najiyya Khanum al-Kurdi, 2009",Made in,Cairo,,,Egypt,,,,,,,Textiles,,http://www.metmuseum.org/art/collection/search/456947,,4/18/2026 4:56:48 AM,"Metropolitan Museum of Art, New York, NY",,,',
+    'JP2210,False,False,True,53976,,Asian Art,1929,Print,,Japan,,,,,1140,Artist," ",Kubo Shunman,"Japanese, 1757–1820",(?),Kubo Shunman,Japanese,1757      ,1820      ,,http://vocab.getty.edu/page/ulan/500121370,https://www.wikidata.org/wiki/Q3200184,19th century,1800,1899,Woodblock print (surimono); ink and color on paper,8 3/8 x 7 3/8 in. (21.3 x 18.7 cm),"H. O. Havemeyer Collection, Bequest of Mrs. H. O. Havemeyer, 1929",,,,,,,,,,,,Prints,,http://www.metmuseum.org/art/collection/search/53976,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Flowers|Pinecones,http://vocab.getty.edu/page/aat/300132399| ,https://www.wikidata.org/wiki/Q506|https://www.wikidata.org/wiki/Q22710',
+    '98.1.8,False,False,False,4586,,The American Wing,1898,Pitcher,"[Castle Garden, New York]",British (American market),,,,,16606,Maker," ",Ralph Stevenson,"British, active Cobridge, ca. 1810–32",", at his Cobridge Pottery","Stevenson, Ralph",British,1805      ,1832      ,,http://vocab.getty.edu/page/ulan/500524524,,ca. 1820–ca. 1832,1817,1835,"Earthenware, transfer-printed",H. 9 in. (22.9 cm),"Gift of Mrs. Isaac Gibson Jaffray, in memory of her husband, 1898",Made in,Stoke-on-Trent,Staffordshire,Staffordshire,England,,,,,,,,,http://www.metmuseum.org/art/collection/search/4586,https://www.wikidata.org/wiki/Q116392052,10/13/2026 3:03:29 PM,"Metropolitan Museum of Art, New York, NY",,,',
+    '52.177.13,False,False,True,51788,,Asian Art,1952,Hanging scroll,,China,Qing dynasty (1644–1911),,,,1258,Artist," ",Xiang He," "," ",Xiang He,Chinese,"          ","          ",,,,dated 1849,1849,1849,Hanging scroll; ink and color on paper,53 1/8 x 22 1/4 in. (134.9 x 56.5 cm),"Bequest of Katherine S. Dreier, 1952",,,,,,,,,,,,Paintings,,http://www.metmuseum.org/art/collection/search/51788,,8/30/2025 4:50:45 AM,"Metropolitan Museum of Art, New York, NY",,,',
+    '1973.333.4,False,False,True,53511,,Asian Art,1973,Obi,流水に花丸模様袋帯|Obi with Large Floral Roundels and Stream,Japan,,,,,,,,,,,,,,,,,,late 19th–early 20th century,1867,1933,"Twill-weave silk with supplementary weft patterning and brocading\r\n\r\n",12 x 156 in. (30.5 x 396.2 cm),"Gift of Mr. and Mrs. Frank Michaelian, 1973",,,,,,,,,,,,Costumes,,http://www.metmuseum.org/art/collection/search/53511,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Flowers,http://vocab.getty.edu/page/aat/300132399,https://www.wikidata.org/wiki/Q506',
+    '53.60.14,False,False,True,70993,,Asian Art,1953,Rank badge,흉배 _조선|胸背  朝鮮|Civil-Official Hyungbae (Rank Badge),Korea,Joseon dynasty (1392–1910),,,,,,,,,,,,,,,,,late 19th century,1867,1899,Silk embroidery on silk damask,8 1/2 x 8 in. (21.59 x 20.32 cm),"Seymour Fund, 1953",,,,,,,,,,,,Textiles-Embroidered,,http://www.metmuseum.org/art/collection/search/70993,,3/6/2025 4:54:30 AM,"Metropolitan Museum of Art, New York, NY",Cranes,http://vocab.getty.edu/page/aat/300254555,https://www.wikidata.org/wiki/Q25365',
+    '2022.432.10,False,False,True,853197,,Asian Art,2022,Hanging scroll,"松竹葡萄栗鼠図|소나무, 대나무, 포도, 그리고 다람쥐|Sonamu, daenamu, podo, geuligo dalamjwi|Pine, Bamboo, Grape, and Squirrel",Korea and Japan,Joseon dynasty (1392–1910),,,,3750,Artist," ",Unidentified," ","Artist, probably Korean",Unidentified," ","          ","          ",,,,18th–19th century,1700,1899,Hanging scroll; ink on paper,"Image: 41 × 11 5/16 in. (104.1 × 28.7 cm)\r\nOverall with mounting: 73 7/8 × 16 3/16 in. (187.6 × 41.1 cm)","Mary and Cheney Cowles Collection, Gift of Mary and Cheney Cowles, 2022",,,,,,,,,,,,Paintings,,http://www.metmuseum.org/art/collection/search/853197,https://www.wikidata.org/wiki/Q126119120,10/27/2025 4:51:38 AM,"Metropolitan Museum of Art, New York, NY",,,',
+    '1975.268.148,False,False,True,36116,229,Asian Art,1975,Hanging scroll,大津絵　松に鷹図|Ōtsu-e of a Falcon Perched on a Pine Tree ,Japan,Edo period (1615–1868),,,,,,,,,,,,,,,,,18th century,1700,1799,Hanging scroll; ink and color on paper,"Image: 24 1/2 in. × 9 in. (62.2 × 22.9 cm)\r\nOverall with mounting: 51 1/2 × 10 in. (130.8 × 25.4 cm)\r\nOverall with knobs: 51 1/2 × 11 7/8 in. (130.8 × 30.2 cm)","The Harry G. C. Packard Collection of Asian Art, Gift of Harry G. C. Packard, and Purchase, Fletcher, Rogers, Harris Brisbane Dick, and Louis V. Bell Funds, Joseph Pulitzer Bequest, and The Annenberg Fund Inc. Gift, 1975",,,,,,,,,,,,Paintings,,http://www.metmuseum.org/art/collection/search/36116,https://www.wikidata.org/wiki/Q78920831,10/2/2026 4:59:41 AM,"Metropolitan Museum of Art, New York, NY",Falcons,http://vocab.getty.edu/page/aat/300250051,https://www.wikidata.org/wiki/Q43489',
+    '2023.569.85,False,False,True,855368,,European Sculpture and Decorative Arts,2023,Medal,Fall of Man | Crucifixion,"German, Saxony",,,,,16533,Artist," ",Hans Reinhart the Elder,"German, Dresden ca. 1510–1581 Leipzig"," ","Reinhart, Hans, the Elder",German,1500      ,1581      ,,http://vocab.getty.edu/page/ulan/500000789,https://www.wikidata.org/wiki/Q1581970,1536,1536,1536,Silver,Diameter (Confirmed): 2 11/16 in. × 3/16 in. (67.8 × 4.9 mm),"Gift of The Mark and Lottie Salton Trust, 2021",,,,,,,,,,,,Medals and Plaquettes,,http://www.metmuseum.org/art/collection/search/855368,,1/31/2025 4:54:36 AM,"Metropolitan Museum of Art, New York, NY",,,',
+    'NE1155.5.M3 K56 1920z,False,False,True,906176,,The Libraries,,,Kindheit und Jugend /|c11 Illustrationen nach Originalzeichnungen von Frans Masereel,,,,,,,,,,,,,,,,,,,,0,0,,,,,,,,,,,,,,,,,http://www.metmuseum.org/art/collection/search/906176,,1/19/2026 4:51:02 AM,"Metropolitan Museum of Art, New York, NY",,,',
+  ] as const;
+
+  it('characterizes ENOENT behavior: silent undefined on lookupRows() and exists: false on mirror:verify without creating a file', async () => {
+    const dir = createTempDir();
+    const missingPath = join(dir, 'absent.sqlite');
+    const mockCtx = createMockContext();
+    const warnSpy = vi.fn();
+    const ctx = { log: { ...mockCtx.log, warning: warnSpy }, signal: mockCtx.signal };
+
+    const service = trackService(new MetMirrorService({ mirrorPath: missingPath }));
+    expect(await service.lookupRows([1], ctx)).toBeUndefined();
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(existsSync(missingPath)).toBe(false);
+
+    const verified = await runVerifyCli(missingPath);
+    expect(verified.exitCode).toBe(1);
+    expect(verified.payload).toMatchObject({
+      ok: false,
+      exists: false,
+      ready: false,
+      total: 0,
+      rowsAsOf: null,
+      checkpoint: null,
+      integrity: { ok: false, results: ['mirror file does not exist'] },
+    });
+    expect(existsSync(missingPath)).toBe(false);
+  }, 15_000);
+
+  it('reopens after atomic rename() (with or without WAL/SHM removal) and unlink across status(), integrityCheck(), raw(), refresh(), and init() (#79)', async () => {
+    const dir = createTempDir();
+    const snap1Bytes = encodeCsvLines(REPRO_SAMPLE_LINES.slice(0, 2)); // 1 row: id 1
+    const snap2Bytes = encodeCsvLines([REPRO_SAMPLE_LINES[0], ...REPRO_SAMPLE_LINES.slice(6, 8)]); // 2 rows: 11492, 21814
+
+    async function seedDb(targetPath: string, commitIsoUtc: string, csvBytes: Uint8Array) {
+      const stub = createUpstreamStub({ commitIsoUtc, csvBytes });
+      const svc = trackService(
+        new MetMirrorService({
+          mirrorPath: targetPath,
+          urls: TEST_URLS,
+          fetchImpl: stub.fetchImpl,
+        }),
+      );
+      await svc.init();
+      await svc.close();
+    }
+
+    const storeMethods = ['status', 'integrityCheck', 'raw', 'refresh', 'init'] as const;
+
+    // 1. Atomic renameSync() — test both removing -wal/-shm AND keeping -wal/-shm.
+    for (const removeSidecars of [true, false]) {
+      const tag = removeSidecars ? 'no-wal' : 'keep-wal';
+      for (const method of storeMethods) {
+        const mirrorPath = join(dir, `rename-${tag}-${method}.sqlite`);
+        const replacementPath = join(dir, `replacement-${tag}-${method}.sqlite`);
+        await seedDb(mirrorPath, '2026-12-14T13:06:00Z', snap1Bytes);
+        await seedDb(replacementPath, '2026-12-21T13:06:00Z', snap2Bytes);
+
+        // Open service on snap1 (1 row, 2026-12-14).
+        const stub = createUpstreamStub({
+          commitIsoUtc: '2026-12-14T13:06:00Z',
+          csvBytes: snap1Bytes,
+        });
+        const service = trackService(
+          new MetMirrorService({ mirrorPath, urls: TEST_URLS, fetchImpl: stub.fetchImpl }),
+        );
+        expect((await service.status()).total).toBe(1);
+
+        if (removeSidecars) {
+          rmSync(`${mirrorPath}-wal`, { force: true });
+          rmSync(`${mirrorPath}-shm`, { force: true });
+        }
+        renameSync(replacementPath, mirrorPath);
+
+        if (method === 'status') {
+          const st = await service.status();
+          expect(st.total).toBe(2);
+          expect(st.rowsAsOf).toBe('2026-12-21');
+        } else if (method === 'integrityCheck') {
+          const res = await service.integrityCheck();
+          expect(res.ok).toBe(true);
+          expect((await service.status()).total).toBe(2);
+        } else if (method === 'raw') {
+          const db = await service.raw();
+          const row = db.prepare('SELECT COUNT(*) AS n FROM met_objects').get() as { n: number };
+          expect(row.n).toBe(2);
+        } else if (method === 'refresh') {
+          // Upstream still serves snap1 (1 row), while replacement DB holds snap2 (2 rows).
+          // A reopened refresh sees snap2's oid != snap1's oid and applies snap1 (1 row, 2 tombstones).
+          const res = await service.refresh();
+          expect(res.recordsApplied).toBe(1);
+          expect(res.tombstonesApplied).toBe(2);
+          expect(res.total).toBe(1);
+        } else {
+          // init() reopens the replacement file on disk and writes snap1 to it (not the unlinked inode).
+          const res = await service.init();
+          expect(res.total).toBe(1);
+          await service.close();
+          const freshReader = trackService(new MetMirrorService({ mirrorPath }));
+          expect((await freshReader.status()).total).toBe(1);
+          expect((await freshReader.status()).rowsAsOf).toBe('2026-12-14');
+        }
+      }
+    }
+
+    // 2. Unlinking mirrorPath while open — all five methods reset the unlinked handle.
+    for (const method of storeMethods) {
+      const mirrorPath = join(dir, `unlink-${method}.sqlite`);
+      const stub = createUpstreamStub({
+        commitIsoUtc: '2026-12-14T13:06:00Z',
+        csvBytes: snap1Bytes,
+      });
+      const service = trackService(
+        new MetMirrorService({ mirrorPath, urls: TEST_URLS, fetchImpl: stub.fetchImpl }),
+      );
+      await service.init();
+      expect((await service.status()).total).toBe(1);
+
+      rmSync(mirrorPath, { force: true });
+      rmSync(`${mirrorPath}-wal`, { force: true });
+      rmSync(`${mirrorPath}-shm`, { force: true });
+
+      if (method === 'status') {
+        const st = await service.status();
+        expect(st.ready).toBe(false);
+        expect(st.total).toBeUndefined();
+      } else if (method === 'integrityCheck') {
+        const res = await service.integrityCheck();
+        expect(res.ok).toBe(true);
+        expect((await service.status()).ready).toBe(false);
+      } else if (method === 'raw') {
+        const db = await service.raw();
+        const row = db.prepare('SELECT COUNT(*) AS n FROM met_objects').get() as { n: number };
+        expect(row.n).toBe(0);
+      } else if (method === 'refresh') {
+        // Fresh DB has no checkpoint, so refresh() downloads snap1 into the new file at mirrorPath.
+        const res = await service.refresh();
+        expect(res.recordsApplied).toBe(1);
+        expect(res.total).toBe(1);
+        expect(existsSync(mirrorPath)).toBe(true);
+      } else {
+        const res = await service.init();
+        expect(res.recordsApplied).toBe(1);
+        expect(res.total).toBe(1);
+        expect(existsSync(mirrorPath)).toBe(true);
+        await service.close();
+        const freshReader = trackService(new MetMirrorService({ mirrorPath }));
+        expect((await freshReader.status()).total).toBe(1);
+      }
+    }
+  }, 20_000);
+
+  it('logs warnings on non-ENOENT statSync errors in lookupRows() and reports exists: null in mirror:verify (#79)', async () => {
+    const dir = createTempDir();
+    const mockCtx = createMockContext();
+    const warnSpy = vi.fn();
+    const ctx = { log: { ...mockCtx.log, warning: warnSpy }, signal: mockCtx.signal };
+
+    // ENOTDIR: mirrorPath nested under a regular file.
+    const regularFile = join(dir, 'not-a-dir');
+    writeFileSync(regularFile, 'plain file', 'utf8');
+    const enotdirPath = join(regularFile, 'mirror.sqlite');
+    const enotdirService = trackService(new MetMirrorService({ mirrorPath: enotdirPath }));
+    expect(await enotdirService.lookupRows([1], ctx)).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    const enotdirVerify = await runVerifyCli(enotdirPath);
+    expect(enotdirVerify.exitCode).toBe(1);
+    expect(enotdirVerify.payload.ok).toBe(false);
+    expect(enotdirVerify.payload.exists).toBeNull();
+    expect(enotdirVerify.payload.integrity.ok).toBe(false);
+    expect(enotdirVerify.payload.integrity.results[0]).toMatch(/ENOTDIR|not a directory/i);
+
+    // EACCES: mirrorPath inside a chmod 000 directory (skip only when running as root).
+    if (process.getuid?.() !== 0) {
+      const lockedDir = mkdtempSync(join(dir, 'locked-'));
+      const lockedMirrorPath = join(lockedDir, 'mirror.sqlite');
+      writeFileSync(lockedMirrorPath, 'placeholder', 'utf8');
+      chmodSync(lockedDir, 0o000);
+      try {
+        warnSpy.mockClear();
+        const eaccesService = trackService(new MetMirrorService({ mirrorPath: lockedMirrorPath }));
+        expect(await eaccesService.lookupRows([1], ctx)).toBeUndefined();
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+
+        const eaccesVerify = await runVerifyCli(lockedMirrorPath);
+        expect(eaccesVerify.exitCode).toBe(1);
+        expect(eaccesVerify.payload.ok).toBe(false);
+        expect(eaccesVerify.payload.exists).toBeNull();
+        expect(eaccesVerify.payload.integrity.ok).toBe(false);
+        expect(eaccesVerify.payload.integrity.results[0]).toMatch(/EACCES|permission denied/i);
+      } finally {
+        chmodSync(lockedDir, 0o755);
+      }
+    }
+  }, 15_000);
+
+  it('skips non-maker slot-0 roles across arbitrary depth, falls back when all excluded, and exposes artistRole and artistSuffix (#80)', async () => {
+    const dir = createTempDir();
+    const mirrorPath = join(dir, 'issue-80.sqlite');
+
+    // Synthetic edge cases: Organization in Photograph|Artist, short suffix slot, trailing blank role.
+    const makeRow = (overrides: Record<number, string>) => {
+      const cols = Array.from({ length: 54 }, () => '');
+      cols[0] = '2026.TEST';
+      cols[3] = 'True';
+      cols[6] = 'Photographs';
+      cols[8] = 'Photograph';
+      cols[9] = 'Synthetic Test Work';
+      for (const [idx, val] of Object.entries(overrides)) {
+        cols[Number(idx)] = val;
+      }
+      return cols.join(',');
+    };
+    const syntheticLines = [
+      // Org in Photograph -> skips to Artist
+      makeRow({
+        4: '990001',
+        16: 'Organization in Photograph|Artist',
+        17: ' |Attributed to',
+        18: 'Example Org|Jane Maker',
+        20: ' |(?)',
+      }),
+      // Fewer slots in Artist Suffix than Artist Role (must read '' safely)
+      makeRow({
+        4: '990002',
+        16: 'Sitter|Artist',
+        17: ' | ',
+        18: 'Sitter Name|Short Suffix Artist',
+        20: ' ',
+      }),
+      // Trailing blank role after excluded role -> falls back to slot 0
+      makeRow({
+        4: '990003',
+        16: 'Sitter|',
+        17: ' | ',
+        18: 'Fallback Sitter|',
+        20: ' | ',
+      }),
+    ];
+
+    const csvBytes = encodeCsvLines([...REAL_ISSUE_80_81_CSV_LINES, ...syntheticLines]);
+    const stub = createUpstreamStub({ commitIsoUtc: '2026-12-28T13:05:52Z', csvBytes });
+    const service = trackService(
+      new MetMirrorService({ mirrorPath, urls: TEST_URLS, fetchImpl: stub.fetchImpl }),
+    );
+    await service.init();
+
+    const ids = [
+      650142, 422435, 651955, 825575, 282820, 341362, 345205, 204303, 368512, 357032, 456947, 53976,
+      4586, 990001, 990002, 990003,
+    ];
+    const lookup = await service.lookupRows(ids, createMockContext());
+    const byId = new Map(lookup?.rows.map((r) => [r.objectID, r]));
+
+    expect(byId.get(650142)).toMatchObject({
+      artistRole: 'Artist',
+      artistPrefix: '',
+      artistDisplayName: 'Jan van der Straet, called Stradanus',
+      artistSuffix: '',
+    });
+    expect(byId.get(422435)).toMatchObject({
+      artistRole: 'Artist',
+      artistPrefix: 'After',
+      artistDisplayName: 'Sir Edward Burne-Jones',
+      artistSuffix: '',
+    });
+    expect(byId.get(651955)).toMatchObject({
+      artistRole: 'Artist',
+      artistPrefix: '',
+      artistDisplayName: 'Francesco Bartolozzi',
+      artistSuffix: '',
+    });
+    expect(byId.get(825575)).toMatchObject({
+      artistRole: 'Artist',
+      artistPrefix: '',
+      artistDisplayName: 'J. Pelicier',
+      artistSuffix: '',
+    });
+    expect(byId.get(282820)).toMatchObject({
+      artistRole: 'Artist',
+      artistPrefix: '',
+      artistDisplayName: 'Helen Levitt',
+      artistSuffix: '',
+    });
+    expect(byId.get(341362)).toMatchObject({
+      artistRole: 'Artist',
+      artistPrefix: '',
+      artistDisplayName: 'Charles-Edouard Delort',
+      artistSuffix: '',
+    });
+    expect(byId.get(345205)).toMatchObject({
+      artistRole: 'Editor',
+      artistPrefix: '',
+      artistDisplayName: 'Lucy Audubon',
+      artistSuffix: '',
+    });
+    // Single-slot & multi-slot all-excluded fallback to slot 0.
+    expect(byId.get(204303)).toMatchObject({
+      artistRole: 'Former Attribution',
+      artistPrefix: '',
+      artistDisplayName: 'Caspicara (Manuel Chil)',
+      artistSuffix: '',
+    });
+    expect(byId.get(368512)).toMatchObject({
+      artistRole: 'Sitter',
+      artistPrefix: '',
+      artistDisplayName: 'Reverend Samuel Stillman, D.D.',
+      artistSuffix: '',
+    });
+    // Deep skip depth: 9 Sitters before slot-9 Artist.
+    expect(byId.get(357032)).toMatchObject({
+      artistRole: 'Artist',
+      artistPrefix: '',
+      artistDisplayName: 'François Georgin',
+      artistSuffix: '',
+    });
+    // Patron is NOT skipped.
+    expect(byId.get(456947)).toMatchObject({
+      artistRole: 'Patron',
+      artistPrefix: '',
+      artistDisplayName: 'Sultan Abdülhamid II',
+      artistSuffix: '(r. 1876–1909)',
+    });
+    // Doubtful suffix (?) and comma suffix.
+    expect(byId.get(53976)).toMatchObject({
+      artistRole: 'Artist',
+      artistPrefix: '',
+      artistDisplayName: 'Kubo Shunman',
+      artistSuffix: '(?)',
+      title: null,
+    });
+    expect(byId.get(4586)).toMatchObject({
+      artistRole: 'Maker',
+      artistPrefix: '',
+      artistDisplayName: 'Ralph Stevenson',
+      artistSuffix: ', at his Cobridge Pottery',
+    });
+    // Synthetic edge cases.
+    expect(byId.get(990001)).toMatchObject({
+      artistRole: 'Artist',
+      artistPrefix: 'Attributed to',
+      artistDisplayName: 'Jane Maker',
+      artistSuffix: '(?)',
+    });
+    expect(byId.get(990002)).toMatchObject({
+      artistRole: 'Artist',
+      artistPrefix: '',
+      artistDisplayName: 'Short Suffix Artist',
+      artistSuffix: '',
+    });
+    expect(byId.get(990003)).toMatchObject({
+      artistRole: 'Sitter',
+      artistPrefix: '',
+      artistDisplayName: 'Fallback Sitter',
+      artistSuffix: '',
+    });
+
+    // Missing any of the newly required columns fails header validation.
+    for (const omitted of ['Department', 'Artist Role', 'Artist Suffix']) {
+      const headers = REPRO_SAMPLE_LINES[0].split(',').filter((h) => h !== omitted);
+      const missingColCsv = encodeCsvLines([headers.join(','), headers.map(() => '').join(',')]);
+      const badStub = createUpstreamStub({
+        commitIsoUtc: '2026-12-28T13:05:52Z',
+        csvBytes: missingColCsv,
+      });
+      const badSvc = trackService(
+        new MetMirrorService({
+          mirrorPath: join(dir, `missing-${omitted.replace(/\s+/g, '-')}.sqlite`),
+          urls: TEST_URLS,
+          fetchImpl: badStub.fetchImpl,
+        }),
+      );
+      await expect(badSvc.init()).rejects.toThrow(
+        new RegExp(`missing required column.*${omitted}`),
+      );
+    }
+  });
+
+  it('extracts trimmed final "|"-delimited English titles for Asian Art while keeping literal "|" in other departments (#81)', async () => {
+    const dir = createTempDir();
+    const mirrorPath = join(dir, 'issue-81.sqlite');
+
+    // Synthetic Asian Art row whose final segment after "|" is whitespace-only -> keeps full cleaned title.
+    const trailingPipeCols = Array.from({ length: 54 }, () => '');
+    trailingPipeCols[0] = '2026.BLANKTAIL';
+    trailingPipeCols[3] = 'True';
+    trailingPipeCols[4] = '990010';
+    trailingPipeCols[6] = 'Asian Art';
+    trailingPipeCols[8] = 'Scroll';
+    trailingPipeCols[9] = 'Original Script Title|   ';
+
+    const csvBytes = encodeCsvLines([...REAL_ISSUE_80_81_CSV_LINES, trailingPipeCols.join(',')]);
+    const stub = createUpstreamStub({ commitIsoUtc: '2026-12-28T13:05:52Z', csvBytes });
+    const service = trackService(
+      new MetMirrorService({ mirrorPath, urls: TEST_URLS, fetchImpl: stub.fetchImpl }),
+    );
+    await service.init();
+
+    const lookup = await service.lookupRows(
+      [51788, 53976, 53511, 70993, 853197, 36116, 855368, 906176, 990010],
+      createMockContext(),
+    );
+    const byId = new Map(lookup?.rows.map((r) => [r.objectID, r]));
+
+    // Blank Asian Art titles -> null.
+    expect(byId.get(51788)?.title).toBeNull();
+    expect(byId.get(53976)?.title).toBeNull();
+    // 1, 2, and 3 pipes in Asian Art -> final English segment.
+    expect(byId.get(53511)?.title).toBe('Obi with Large Floral Roundels and Stream');
+    expect(byId.get(70993)?.title).toBe('Civil-Official Hyungbae (Rank Badge)');
+    expect(byId.get(853197)?.title).toBe('Pine, Bamboo, Grape, and Squirrel');
+    expect(byId.get(853197)?.artistSuffix).toBe('Artist, probably Korean');
+    // Trailing whitespace on final Asian Art segment trimmed.
+    expect(byId.get(36116)?.title).toBe('Ōtsu-e of a Falcon Perched on a Pine Tree');
+    // Blank final segment after "|" falls back to the full cleaned title.
+    expect(byId.get(990010)?.title).toBe('Original Script Title|   ');
+    // Non-Asian-Art departments preserve "|" verbatim.
+    expect(byId.get(855368)?.title).toBe('Fall of Man | Crucifixion');
+    expect(byId.get(906176)?.title).toBe(
+      'Kindheit und Jugend /|c11 Illustrationen nach Originalzeichnungen von Frans Masereel',
+    );
+  });
+
+  it('upgrades a real v1 SQLite mirror to v2 cleanly, drops stale v1 rows, and forces refresh() to re-ingest on unchanged LFS oid (#80, #81)', async () => {
+    const dir = createTempDir();
+    const mirrorPath = join(dir, 'v1-upgrade.sqlite');
+    const csvBytes = encodeCsvLines(REAL_ISSUE_80_81_CSV_LINES);
+    const { oid } = makeLfsPointer(csvBytes);
+    const sameCheckpoint = `2026-12-28T13:05:52Z|${oid}`;
+
+    // Build a genuine v1 SQLite database (11 columns, schema_version = 1, ready = true, same LFS oid).
+    const v1Store = sqliteMirrorStore({
+      path: mirrorPath,
+      table: 'met_objects',
+      primaryKey: 'object_id',
+      columns: {
+        object_id: 'INTEGER',
+        title: 'TEXT',
+        object_name: 'TEXT',
+        artist_prefix: 'TEXT',
+        artist_display_name: 'TEXT',
+        object_date: 'TEXT',
+        accession_number: 'TEXT',
+        credit_line: 'TEXT',
+        gallery_number: 'TEXT',
+        is_public_domain: 'INTEGER',
+        snapshot_oid: 'TEXT',
+      },
+      indexes: [{ columns: ['snapshot_oid'] }],
+      version: 1,
+      migrations: [
+        {
+          version: 1,
+          up(handle) {
+            handle.exec(`CREATE TABLE IF NOT EXISTS met_objects_stage (
+              object_id INTEGER PRIMARY KEY,
+              title TEXT,
+              object_name TEXT,
+              artist_prefix TEXT,
+              artist_display_name TEXT,
+              object_date TEXT,
+              accession_number TEXT,
+              credit_line TEXT,
+              gallery_number TEXT,
+              is_public_domain INTEGER,
+              snapshot_oid TEXT
+            )`);
+          },
+        },
+      ],
+    });
+    const v1Mirror = defineMirror({
+      name: 'met-openaccess-csv',
+      store: v1Store,
+      async *sync() {
+        yield {
+          records: [
+            {
+              object_id: 650142,
+              title: 'Allegory of the Course of Human Life (Choosing Virtue)',
+              object_name: 'Drawing',
+              artist_prefix: '',
+              artist_display_name: 'Paolo Veronese (Paolo Caliari)',
+              object_date: '1570 or before',
+              accession_number: '2014.762',
+              credit_line: 'Acquisitions Fund, 2014',
+              gallery_number: '',
+              is_public_domain: 1,
+              snapshot_oid: oid,
+            },
+            {
+              object_id: 70993,
+              title: '흉배 _조선|胸背  朝鮮|Civil-Official Hyungbae (Rank Badge)',
+              object_name: 'Rank badge',
+              artist_prefix: '',
+              artist_display_name: '',
+              object_date: 'late 19th century',
+              accession_number: '53.60.14',
+              credit_line: 'Seymour Fund, 1953',
+              gallery_number: '',
+              is_public_domain: 1,
+              snapshot_oid: oid,
+            },
+          ],
+          checkpoint: sameCheckpoint,
+        };
+      },
+    });
+    await v1Mirror.runSync({ mode: 'init' });
+    expect((await v1Mirror.status()).ready).toBe(true);
+    await v1Mirror.close();
+
+    // Open with v2 MetMirrorService: must upgrade cleanly, serve no stale v1 rows, and report not ready.
+    const mockCtx = createMockContext();
+    const warnSpy = vi.fn();
+    const ctx = { log: { ...mockCtx.log, warning: warnSpy }, signal: mockCtx.signal };
+    const stub = createUpstreamStub({ commitIsoUtc: '2026-12-28T13:05:52Z', csvBytes });
+    const service = trackService(
+      new MetMirrorService({ mirrorPath, urls: TEST_URLS, fetchImpl: stub.fetchImpl }),
+    );
+
+    expect(await service.lookupRows([650142, 70993], ctx)).toBeUndefined();
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    const upgradedStatus = await service.status();
+    expect(upgradedStatus.ready).toBe(false);
+    expect(upgradedStatus.status).toBe('pending');
+    expect(upgradedStatus.total).toBeUndefined();
+    expect(upgradedStatus.checkpoint).toBeUndefined();
+    expect(upgradedStatus.rowsAsOf).toBeUndefined();
+
+    const db = await service.raw();
+    const rowCount = db.prepare('SELECT COUNT(*) AS n FROM met_objects').get() as { n: number };
+    expect(rowCount.n).toBe(0);
+    const versionRow = db.prepare('SELECT MAX(version) AS v FROM schema_version').get() as {
+      v: number;
+    };
+    expect(versionRow.v).toBe(2);
+    const liveCols = new Set(
+      (db.prepare('PRAGMA table_info(met_objects)').all() as { name: string }[]).map((c) => c.name),
+    );
+    expect(liveCols.has('artist_role')).toBe(true);
+    expect(liveCols.has('artist_suffix')).toBe(true);
+    const stageCols = new Set(
+      (db.prepare('PRAGMA table_info(met_objects_stage)').all() as { name: string }[]).map(
+        (c) => c.name,
+      ),
+    );
+    expect(stageCols.has('artist_role')).toBe(true);
+    expect(stageCols.has('artist_suffix')).toBe(true);
+
+    // mirror:verify reports ok: false, ready: false on the upgraded pending store.
+    const verifyPending = await runVerifyCli(mirrorPath);
+    expect(verifyPending.exitCode).toBe(1);
+    expect(verifyPending.payload).toMatchObject({
+      ok: false,
+      exists: true,
+      ready: false,
+      total: 0,
+      rowsAsOf: null,
+    });
+
+    // refresh() re-ingests even though the upstream LFS oid is identical to v1's stored oid.
+    const refresh1 = await service.refresh();
+    expect(refresh1.recordsApplied).toBe(20);
+    expect(refresh1.total).toBe(20);
+    expect(stub.counts.csv).toBe(1);
+
+    const postRefresh = await service.lookupRows([650142, 70993], ctx);
+    expect(postRefresh?.rowsAsOf).toBe('2026-12-28');
+    expect(postRefresh?.rows[0]).toMatchObject({
+      objectID: 650142,
+      artistRole: 'Artist',
+      artistDisplayName: 'Jan van der Straet, called Stradanus',
+    });
+    expect(postRefresh?.rows[1]).toMatchObject({
+      objectID: 70993,
+      title: 'Civil-Official Hyungbae (Rank Badge)',
+    });
+
+    // Subsequent refresh() with the same LFS oid skips download cleanly.
+    const refresh2 = await service.refresh();
+    expect(refresh2.pagesFetched).toBe(0);
+    expect(stub.counts.csv).toBe(1);
   }, 15_000);
 });

@@ -9,8 +9,9 @@
  * unchanged LFS `oid`s on refresh, removes deleted IDs via index-backed
  * snapshot tombstones inside the fenced sync lease, serves fail-soft ID lookups
  * without creating or mutating empty database files on read (reopening
- * automatically across atomic `rename()` replacements), and schedules HTTP
- * refreshes in a compiled child worker torn down cleanly on shutdown.
+ * automatically across atomic `rename()` replacements and unlinks across all
+ * store methods), and schedules HTTP refreshes in a compiled child worker torn
+ * down cleanly on shutdown.
  *
  * @module services/met/met-mirror-service
  */
@@ -81,7 +82,7 @@ export const MetMirrorRowSchema = z.object({
     .string()
     .nullable()
     .describe(
-      'Artwork title from the Met Open Access export (modified: HTML character references decoded and italic tags stripped), or null when blank in the export.',
+      'Artwork title from the Met Open Access export (modified: HTML character references decoded, italic tags stripped, and Asian Art "|"-delimited alternate scripts reduced to the final English segment), or null when blank in the export.',
     ),
   objectName: z
     .string()
@@ -90,6 +91,16 @@ export const MetMirrorRowSchema = z.object({
     .string()
     .describe('Lead artist qualifier (e.g., "Style of", "Attributed to"), or "" when unqualified.'),
   artistDisplayName: z.string().describe('Lead artist display name, or "" when unattributed.'),
+  artistSuffix: z
+    .string()
+    .describe(
+      'Text the Met places after artistDisplayName (e.g., "(?)", "(r. 1876–1909)", ", Paris"), or "" when absent.',
+    ),
+  artistRole: z
+    .string()
+    .describe(
+      'Lead attribution role (e.g., "Artist", "Maker", "Patron", "Former Attribution"), or "" when unattributed.',
+    ),
   objectDate: z.string().describe('Display date string for the artwork.'),
   accessionNumber: z.string().describe('Met accession number.'),
   creditLine: z.string().describe('Acquisition credit line.'),
@@ -154,6 +165,8 @@ const STAGE_TABLE_DDL = `CREATE TABLE IF NOT EXISTS ${STAGE_TABLE} (
   object_name TEXT,
   artist_prefix TEXT,
   artist_display_name TEXT,
+  artist_suffix TEXT,
+  artist_role TEXT,
   object_date TEXT,
   accession_number TEXT,
   credit_line TEXT,
@@ -166,14 +179,16 @@ const STAGE_CLEAR_SQL = `DELETE FROM ${STAGE_TABLE}`;
 
 const STAGE_UPSERT_SQL = `INSERT INTO ${STAGE_TABLE} (
   object_id, title, object_name, artist_prefix, artist_display_name,
-  object_date, accession_number, credit_line, gallery_number,
-  is_public_domain, snapshot_oid
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  artist_suffix, artist_role, object_date, accession_number, credit_line,
+  gallery_number, is_public_domain, snapshot_oid
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(object_id) DO UPDATE SET
   title = excluded.title,
   object_name = excluded.object_name,
   artist_prefix = excluded.artist_prefix,
   artist_display_name = excluded.artist_display_name,
+  artist_suffix = excluded.artist_suffix,
+  artist_role = excluded.artist_role,
   object_date = excluded.object_date,
   accession_number = excluded.accession_number,
   credit_line = excluded.credit_line,
@@ -185,7 +200,7 @@ ON CONFLICT(object_id) DO UPDATE SET
  * Primary-key keyset scan reading verified rows from `met_objects_stage` in
  * bounded pages without `OFFSET` scans or whole-table buffering.
  */
-export const STAGE_READ_PAGE_SQL = `SELECT object_id, title, object_name, artist_prefix, artist_display_name, object_date, accession_number, credit_line, gallery_number, is_public_domain, snapshot_oid FROM ${STAGE_TABLE} WHERE object_id > ? ORDER BY object_id LIMIT ?`;
+export const STAGE_READ_PAGE_SQL = `SELECT object_id, title, object_name, artist_prefix, artist_display_name, artist_suffix, artist_role, object_date, accession_number, credit_line, gallery_number, is_public_domain, snapshot_oid FROM ${STAGE_TABLE} WHERE object_id > ? ORDER BY object_id LIMIT ?`;
 
 /**
  * Index-backed lookup for rows absent from the current snapshot (`snapshot_oid`
@@ -199,13 +214,31 @@ const REQUIRED_CSV_COLUMNS = [
   'Is Public Domain',
   'Object ID',
   'Gallery Number',
+  'Department',
   'Object Name',
   'Title',
+  'Artist Role',
   'Artist Prefix',
   'Artist Display Name',
+  'Artist Suffix',
   'Object Date',
   'Credit Line',
 ] as const;
+
+/**
+ * Non-maker roles skipped at slot 0 when selecting the lead attribution from
+ * `|`-delimited CSV artist columns, matching the Met Collection API's ordering
+ * when a maker appears in a later slot.
+ */
+const NON_MAKER_LEAD_ROLES = new Set([
+  'Former Attribution',
+  'Sitter',
+  'Subject',
+  'Dedicatee',
+  'Person in Photograph',
+  'Subject of book',
+  'Organization in Photograph',
+]);
 
 type RequiredCsvColumn = (typeof REQUIRED_CSV_COLUMNS)[number];
 
@@ -343,14 +376,73 @@ function cleanCatalogText(raw: string): string {
 }
 
 /**
- * Extract the lead artist slot before `|`, clean catalog text, and trim
- * padding (the Met CSV stores literal `" "` for unqualified single artists and
- * `" |Cast by"` when the lead artist is unqualified).
+ * Select the first `|`-delimited constituent slot whose trimmed `Artist Role`
+ * is non-empty and not in {@link NON_MAKER_LEAD_ROLES}, falling back to slot
+ * `0` when every slot is excluded or empty. Reads role, prefix, display name,
+ * and suffix from that one slot so they stay aligned (padding such as `" "`
+ * trims to `""`).
  */
-function normalizeLeadArtistSlot(raw: string): string {
-  const pipeIndex = raw.indexOf('|');
-  const lead = pipeIndex === -1 ? raw : raw.slice(0, pipeIndex);
-  return cleanCatalogText(lead).trim();
+function selectLeadArtist(
+  rawRole: string,
+  rawPrefix: string,
+  rawDisplayName: string,
+  rawSuffix: string,
+): {
+  artistDisplayName: string;
+  artistPrefix: string;
+  artistRole: string;
+  artistSuffix: string;
+} {
+  if (
+    !rawRole.includes('|') &&
+    !rawPrefix.includes('|') &&
+    !rawDisplayName.includes('|') &&
+    !rawSuffix.includes('|')
+  ) {
+    return {
+      artistRole: cleanCatalogText(rawRole).trim(),
+      artistPrefix: cleanCatalogText(rawPrefix).trim(),
+      artistDisplayName: cleanCatalogText(rawDisplayName).trim(),
+      artistSuffix: cleanCatalogText(rawSuffix).trim(),
+    };
+  }
+
+  const roles = rawRole.split('|').map((slot) => cleanCatalogText(slot).trim());
+  const chosenIndex = roles.findIndex((role) => role.length > 0 && !NON_MAKER_LEAD_ROLES.has(role));
+  const idx = chosenIndex === -1 ? 0 : chosenIndex;
+  const pick = (raw: string): string => cleanCatalogText(raw.split('|')[idx] ?? '').trim();
+
+  return {
+    artistRole: roles[idx] ?? '',
+    artistPrefix: pick(rawPrefix),
+    artistDisplayName: pick(rawDisplayName),
+    artistSuffix: pick(rawSuffix),
+  };
+}
+
+/**
+ * Clean an artwork title from the Open Access CSV: map blank titles to `null`,
+ * and for `Asian Art` rows carrying `|`-delimited alternate scripts extract the
+ * trimmed final English segment (falling back to the cleaned title if that
+ * segment is empty). Non-Asian-Art departments preserve `|` verbatim.
+ */
+function normalizeCatalogTitle(rawTitle: string, rawDepartment: string): string | null {
+  const cleaned = cleanCatalogText(rawTitle);
+  if (cleaned.trim().length === 0) return null;
+  if (rawDepartment.trim() === 'Asian Art') {
+    const lastPipe = cleaned.lastIndexOf('|');
+    if (lastPipe !== -1) {
+      const englishTitle = cleaned.slice(lastPipe + 1).trim();
+      return englishTitle.length > 0 ? englishTitle : cleaned;
+    }
+  }
+  return cleaned;
+}
+
+/** Extract a Node/POSIX string `code` (e.g., `ENOENT`, `EACCES`) from an unknown error. */
+export function errnoCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
+  return typeof error.code === 'string' ? error.code : undefined;
 }
 
 function assertHttpUrl(raw: string, flagName: string): string {
@@ -538,15 +630,22 @@ function csvRowToMirrorRow(
     throw new Error(`Out-of-range Object ID "${rawId}" in CSV data row ${rowNumber}.`);
   }
 
-  const cleanedTitle = cleanCatalogText(get('Title'));
-  const title = cleanedTitle.trim().length === 0 ? null : cleanedTitle;
+  const title = normalizeCatalogTitle(get('Title'), get('Department'));
+  const artist = selectLeadArtist(
+    get('Artist Role'),
+    get('Artist Prefix'),
+    get('Artist Display Name'),
+    get('Artist Suffix'),
+  );
 
   return {
     object_id: objectId,
     title,
     object_name: cleanCatalogText(get('Object Name')),
-    artist_prefix: normalizeLeadArtistSlot(get('Artist Prefix')),
-    artist_display_name: normalizeLeadArtistSlot(get('Artist Display Name')),
+    artist_prefix: artist.artistPrefix,
+    artist_display_name: artist.artistDisplayName,
+    artist_suffix: artist.artistSuffix,
+    artist_role: artist.artistRole,
     object_date: cleanCatalogText(get('Object Date')),
     accession_number: normalizeNewlines(get('Object Number')),
     credit_line: cleanCatalogText(get('Credit Line')),
@@ -564,6 +663,8 @@ function dbRowToMirrorRow(raw: MirrorRow): MetMirrorRow {
     typeof raw.object_name !== 'string' ||
     typeof raw.artist_prefix !== 'string' ||
     typeof raw.artist_display_name !== 'string' ||
+    typeof raw.artist_suffix !== 'string' ||
+    typeof raw.artist_role !== 'string' ||
     typeof raw.object_date !== 'string' ||
     typeof raw.accession_number !== 'string' ||
     typeof raw.credit_line !== 'string' ||
@@ -579,6 +680,8 @@ function dbRowToMirrorRow(raw: MirrorRow): MetMirrorRow {
     objectName: raw.object_name,
     artistPrefix: raw.artist_prefix,
     artistDisplayName: raw.artist_display_name,
+    artistSuffix: raw.artist_suffix,
+    artistRole: raw.artist_role,
     objectDate: raw.object_date,
     accessionNumber: raw.accession_number,
     creditLine: raw.credit_line,
@@ -736,7 +839,7 @@ export class MetMirrorService {
 
   /** Run a full init of the local mirror from the Open Access CSV. */
   async init(signal?: AbortSignal, onProgress?: SyncProgress): Promise<SyncResult> {
-    const mirror = this.requireMirror();
+    const mirror = await this.ensureCurrentMirror();
     try {
       return await mirror.runSync({
         mode: 'init',
@@ -753,7 +856,7 @@ export class MetMirrorService {
    * returns immediately without downloading the CSV when the `oid` is unchanged.
    */
   async refresh(signal?: AbortSignal, onProgress?: SyncProgress): Promise<SyncResult> {
-    const mirror = this.requireMirror();
+    const mirror = await this.ensureCurrentMirror();
     try {
       return await mirror.runSync({
         mode: 'refresh',
@@ -767,7 +870,8 @@ export class MetMirrorService {
 
   /** Current sync status plus parsed `rowsAsOf` (`YYYY-MM-DD`) when available. */
   async status(): Promise<MetMirrorStatus> {
-    const status = await this.requireMirror().status();
+    const mirror = await this.ensureCurrentMirror();
+    const status = await mirror.status();
     this.recordOpenedFileId();
     const parsed = status.checkpoint ? parseCheckpoint(status.checkpoint) : undefined;
     return {
@@ -778,14 +882,16 @@ export class MetMirrorService {
 
   /** Run SQLite `PRAGMA integrity_check` on the mirror store. */
   async integrityCheck(): Promise<{ ok: boolean; results: string[] }> {
-    const result = await this.requireMirror().store.integrityCheck();
+    const mirror = await this.ensureCurrentMirror();
+    const result = await mirror.store.integrityCheck();
     this.recordOpenedFileId();
     return result;
   }
 
   /** Access the underlying SQLite handle (e.g. for diagnostics or query plan checks). */
   async raw(): Promise<SqliteHandle> {
-    const handle = await this.requireMirror().raw();
+    const mirror = await this.ensureCurrentMirror();
+    const handle = await mirror.raw();
     this.recordOpenedFileId();
     return handle;
   }
@@ -796,9 +902,9 @@ export class MetMirrorService {
    * Returns `undefined` without creating or mutating any SQLite file when
    * unconfigured, when `objectIDs` is empty, when the path is absent, not a
    * regular file, or 0 bytes, when the mirror has never completed an init, or
-   * when the store is corrupt/unreadable (logging a warning on store errors).
-   * Reopens cleanly on `(dev, ino)` changes from atomic `rename()` replacements
-   * and always rethrows caller cancellation.
+   * when the store is corrupt/unreadable (logging a warning on non-`ENOENT`
+   * stat errors and store errors). Reopens cleanly on `(dev, ino)` changes from
+   * atomic `rename()` replacements and always rethrows caller cancellation.
    */
   async lookupRows(
     objectIDs: readonly number[],
@@ -811,7 +917,17 @@ export class MetMirrorService {
     let stat: Stats;
     try {
       stat = statSync(this.mirrorPath);
-    } catch {
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code !== 'ENOENT') {
+        ctx.log.warning(
+          'Local Met Open Access mirror path could not be inspected; returning bare object IDs',
+          {
+            ...(code ? { code } : {}),
+            error: error instanceof Error ? error.message : String(error),
+          },
+        );
+      }
       if (this.mirror) await this.resetMirror();
       return undefined;
     }
@@ -821,8 +937,9 @@ export class MetMirrorService {
     }
     if (
       this.mirror &&
-      this.openedFileId &&
-      (this.openedFileId.dev !== stat.dev || this.openedFileId.ino !== stat.ino)
+      (!this.openedFileId ||
+        this.openedFileId.dev !== stat.dev ||
+        this.openedFileId.ino !== stat.ino)
     ) {
       await this.resetMirror();
     }
@@ -1015,6 +1132,35 @@ export class MetMirrorService {
     return siblingJs;
   }
 
+  /**
+   * Ensure any already-open handle still points at the current inode at
+   * `this.mirrorPath`, closing and resetting it when the file was replaced,
+   * unlinked, or changed to a non-file. Leaves unopened mirrors untouched so
+   * first-open creation semantics stay intact.
+   */
+  private async ensureCurrentMirror(): Promise<Mirror> {
+    if (this.mirrorPath === undefined) {
+      throw new Error('MET_MIRROR_PATH is not configured.');
+    }
+    if (this.mirror) {
+      let current: Stats | undefined;
+      try {
+        current = statSync(this.mirrorPath);
+      } catch {
+        current = undefined;
+      }
+      if (
+        !current?.isFile() ||
+        !this.openedFileId ||
+        this.openedFileId.dev !== current.dev ||
+        this.openedFileId.ino !== current.ino
+      ) {
+        await this.resetMirror();
+      }
+    }
+    return this.requireMirror();
+  }
+
   private requireMirror(): Mirror {
     if (this.mirrorPath === undefined) {
       throw new Error('MET_MIRROR_PATH is not configured.');
@@ -1031,6 +1177,8 @@ export class MetMirrorService {
           object_name: 'TEXT',
           artist_prefix: 'TEXT',
           artist_display_name: 'TEXT',
+          artist_suffix: 'TEXT',
+          artist_role: 'TEXT',
           object_date: 'TEXT',
           accession_number: 'TEXT',
           credit_line: 'TEXT',
@@ -1039,12 +1187,43 @@ export class MetMirrorService {
           snapshot_oid: 'TEXT',
         },
         indexes: [{ columns: ['snapshot_oid'] }],
-        version: 1,
+        version: 2,
         migrations: [
           {
             version: 1,
             up(handle) {
               handle.exec(STAGE_TABLE_DDL);
+            },
+          },
+          {
+            version: 2,
+            up(handle) {
+              const existingColumns = new Set(
+                handle
+                  .prepare<{ name: string }>(`PRAGMA table_info(${MIRROR_TABLE})`)
+                  .all()
+                  .map((col) => col.name),
+              );
+              if (!existingColumns.has('artist_suffix')) {
+                handle.exec(`ALTER TABLE ${MIRROR_TABLE} ADD COLUMN artist_suffix TEXT`);
+              }
+              if (!existingColumns.has('artist_role')) {
+                handle.exec(`ALTER TABLE ${MIRROR_TABLE} ADD COLUMN artist_role TEXT`);
+              }
+              handle.exec(`DROP TABLE IF EXISTS ${STAGE_TABLE}; ${STAGE_TABLE_DDL};`);
+              handle.exec(
+                `DELETE FROM ${MIRROR_TABLE};
+                 UPDATE mirror_sync_state
+                    SET status = 'pending',
+                        mode = NULL,
+                        cursor = NULL,
+                        checkpoint = NULL,
+                        started_at = NULL,
+                        completed_at = NULL,
+                        total = NULL,
+                        error = NULL
+                  WHERE id = 1;`,
+              );
             },
           },
         ],
@@ -1193,6 +1372,8 @@ export class MetMirrorService {
               row.object_name ?? null,
               row.artist_prefix ?? null,
               row.artist_display_name ?? null,
+              row.artist_suffix ?? null,
+              row.artist_role ?? null,
               row.object_date ?? null,
               row.accession_number ?? null,
               row.credit_line ?? null,

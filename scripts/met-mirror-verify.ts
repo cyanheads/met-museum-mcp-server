@@ -9,43 +9,44 @@
 
 import { type Stats, statSync } from 'node:fs';
 import { logger, requestContextService } from '@cyanheads/mcp-ts-core/utils';
+import { errnoCode } from '@/services/met/met-mirror-service.js';
 import { createMirrorCliContext, finishCli, writeJsonStdout } from './_mirror-context.js';
 
 const cli = await createMirrorCliContext();
 const ctx = requestContextService.createRequestContext({ operation: 'met.mirror.cli.verify' });
 
-let stat: Stats | undefined;
-try {
-  stat = statSync(cli.mirrorPath);
-} catch {
+async function failVerify(exists: boolean | null, reason: string): Promise<never> {
   await writeJsonStdout({
     ok: false,
     path: cli.mirrorPath,
-    exists: false,
-    ready: false,
-    total: 0,
-    rowsAsOf: null,
-    checkpoint: null,
-    integrity: { ok: false, results: ['mirror file does not exist'] },
-  });
-  await finishCli(cli.dispose, 1);
-}
-
-if (!stat?.isFile() || stat.size === 0) {
-  const reason = !stat?.isFile()
-    ? 'mirror path is not a regular file'
-    : 'mirror file is empty (0 bytes)';
-  await writeJsonStdout({
-    ok: false,
-    path: cli.mirrorPath,
-    exists: true,
+    exists,
     ready: false,
     total: 0,
     rowsAsOf: null,
     checkpoint: null,
     integrity: { ok: false, results: [reason] },
   });
-  await finishCli(cli.dispose, 1);
+  return await finishCli(cli.dispose, 1);
+}
+
+let stat: Stats | undefined;
+try {
+  stat = statSync(cli.mirrorPath);
+} catch (err) {
+  if (errnoCode(err) === 'ENOENT') {
+    await failVerify(false, 'mirror file does not exist');
+  } else {
+    const error = err instanceof Error ? err : new Error(String(err));
+    logger.error('Met Open Access mirror verify failed.', error, ctx);
+    await failVerify(null, error.message);
+  }
+}
+
+if (!stat?.isFile() || stat.size === 0) {
+  const reason = !stat?.isFile()
+    ? 'mirror path is not a regular file'
+    : 'mirror file is empty (0 bytes)';
+  await failVerify(true, reason);
 }
 
 try {
@@ -69,15 +70,5 @@ try {
 } catch (err) {
   const error = err instanceof Error ? err : new Error(String(err));
   logger.error('Met Open Access mirror verify failed.', error, ctx);
-  await writeJsonStdout({
-    ok: false,
-    path: cli.mirrorPath,
-    exists: true,
-    ready: false,
-    total: 0,
-    rowsAsOf: null,
-    checkpoint: null,
-    integrity: { ok: false, results: [error.message] },
-  });
-  await finishCli(cli.dispose, 1);
+  await failVerify(true, error.message);
 }

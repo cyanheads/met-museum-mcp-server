@@ -39,14 +39,40 @@ export function missingMirrorRowsNotice(missingCount: number, rowsAsOf: string):
     : `${missingCount} returned object IDs are not in the local Open Access export (as of ${rowsAsOf}); fetch them with met_get_object.`;
 }
 
+const BLANK_TITLE_PLACEHOLDER = '(title not in export — use met_get_object)';
+
 const prose = (value: string): string => escapeMarkdownInline(value) || '—';
 
+/**
+ * Trim leading and trailing spaces/tabs only, never `\r` or `\n`, so embedded
+ * line breaks on attribution parts survive intact.
+ */
+const trimHorizontal = (value: string): string => {
+  let start = 0;
+  let end = value.length;
+  while (start < end && (value[start] === ' ' || value[start] === '\t')) start++;
+  while (end > start && (value[end - 1] === ' ' || value[end - 1] === '\t')) end--;
+  return value.slice(start, end);
+};
+
+/**
+ * Join lead attribution parts matching `met_get_object`: qualifier and name
+ * separated by a space, then suffix directly after a leading comma (`, Paris`)
+ * or after a space otherwise (`(?)`, `(r. 1876–1909)`).
+ */
+function formatAttribution(row: MetMirrorRow): string {
+  const named = [trimHorizontal(row.artistPrefix), trimHorizontal(row.artistDisplayName)]
+    .filter(Boolean)
+    .join(' ');
+  const suffix = trimHorizontal(row.artistSuffix);
+  if (!named || !suffix) return named || suffix;
+  return suffix.startsWith(',') ? `${named}${suffix}` : `${named} ${suffix}`;
+}
+
 function formatMirrorRow(row: MetMirrorRow): string {
-  const title = row.title === null ? '(Untitled)' : escapeMarkdownInline(row.title) || '(Untitled)';
-  const artist =
-    [row.artistPrefix, row.artistDisplayName].filter(Boolean).map(escapeMarkdownInline).join(' ') ||
-    '—';
-  return `- **${row.objectID}** — ${title} | **Object name:** ${prose(row.objectName)} | **Artist:** ${artist} | **Date:** ${prose(row.objectDate)} | **Accession:** ${prose(row.accessionNumber)} | **Credit:** ${prose(row.creditLine)} | **Gallery:** ${prose(row.GalleryNumber)} | **isPublicDomain:** ${row.isPublicDomain ? 'Yes (CC0)' : 'No'}`;
+  const title = escapeMarkdownInline(row.title ?? '') || BLANK_TITLE_PLACEHOLDER;
+  const artist = prose(formatAttribution(row));
+  return `- **${row.objectID}** — ${title} | **Object name:** ${prose(row.objectName)} | **Artist:** ${artist} | **Artist role:** ${prose(row.artistRole)} | **Date:** ${prose(row.objectDate)} | **Accession:** ${prose(row.accessionNumber)} | **Credit:** ${prose(row.creditLine)} | **Gallery:** ${prose(row.GalleryNumber)} | **isPublicDomain:** ${row.isPublicDomain ? 'Yes (CC0)' : 'No'}`;
 }
 
 /**
