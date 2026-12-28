@@ -1,6 +1,6 @@
 # met-museum-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 18:52:11
+Generated on: 2026-12-28 19:31:40
 
 ```text
 met-museum-mcp-server/
@@ -195,6 +195,7 @@ met-museum-mcp-server/
 │   │   ├── page.test.ts
 │   │   └── view.test.ts
 │   ├── helpers/
+│   │   ├── mirror-fixture.ts
 │   │   ├── read-markdown-text.test.ts
 │   │   └── read-markdown-text.ts
 │   ├── prompts/

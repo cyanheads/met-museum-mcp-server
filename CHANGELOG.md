@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.3](changelog/0.11.x/0.11.3.md) — 2026-12-28
+
+Hardened met_get_object URL validation and link delimiting, mirror handle reopen and non-ENOENT stat reporting, schema v2 lead-artist and Asian Art title normalization, and cron time zone docs.
+
 ## [0.11.2](changelog/0.11.x/0.11.2.md) — 2026-12-27
 
 Opt-in local Open Access SQLite mirror for search and list rows, blank form filter normalization, and catalog prose and gallery alignment fixes.
