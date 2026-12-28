@@ -810,6 +810,7 @@ export class MetMirrorService {
 
   private mirror: Mirror | undefined;
   private openedFileId: { dev: number; ino: number } | undefined;
+  private activeMirrorOps = 0;
   private scheduledJobId: string | undefined;
   private activeRefreshChild: ChildProcess | undefined;
   private activeRefreshExit: Promise<RefreshWorkerOutcome> | undefined;
@@ -839,16 +840,15 @@ export class MetMirrorService {
 
   /** Run a full init of the local mirror from the Open Access CSV. */
   async init(signal?: AbortSignal, onProgress?: SyncProgress): Promise<SyncResult> {
-    const mirror = await this.ensureCurrentMirror();
-    try {
-      return await mirror.runSync({
-        mode: 'init',
-        ...(signal ? { signal } : {}),
-        ...(onProgress ? { onProgress } : {}),
-      });
-    } finally {
-      this.recordOpenedFileId();
-    }
+    return await this.withCurrentMirror(
+      (mirror) =>
+        mirror.runSync({
+          mode: 'init',
+          ...(signal ? { signal } : {}),
+          ...(onProgress ? { onProgress } : {}),
+        }),
+      true,
+    );
   }
 
   /**
@@ -856,23 +856,20 @@ export class MetMirrorService {
    * returns immediately without downloading the CSV when the `oid` is unchanged.
    */
   async refresh(signal?: AbortSignal, onProgress?: SyncProgress): Promise<SyncResult> {
-    const mirror = await this.ensureCurrentMirror();
-    try {
-      return await mirror.runSync({
-        mode: 'refresh',
-        ...(signal ? { signal } : {}),
-        ...(onProgress ? { onProgress } : {}),
-      });
-    } finally {
-      this.recordOpenedFileId();
-    }
+    return await this.withCurrentMirror(
+      (mirror) =>
+        mirror.runSync({
+          mode: 'refresh',
+          ...(signal ? { signal } : {}),
+          ...(onProgress ? { onProgress } : {}),
+        }),
+      true,
+    );
   }
 
   /** Current sync status plus parsed `rowsAsOf` (`YYYY-MM-DD`) when available. */
   async status(): Promise<MetMirrorStatus> {
-    const mirror = await this.ensureCurrentMirror();
-    const status = await mirror.status();
-    this.recordOpenedFileId();
+    const status = await this.withCurrentMirror((mirror) => mirror.status());
     const parsed = status.checkpoint ? parseCheckpoint(status.checkpoint) : undefined;
     return {
       ...status,
@@ -882,18 +879,12 @@ export class MetMirrorService {
 
   /** Run SQLite `PRAGMA integrity_check` on the mirror store. */
   async integrityCheck(): Promise<{ ok: boolean; results: string[] }> {
-    const mirror = await this.ensureCurrentMirror();
-    const result = await mirror.store.integrityCheck();
-    this.recordOpenedFileId();
-    return result;
+    return await this.withCurrentMirror((mirror) => mirror.store.integrityCheck());
   }
 
   /** Access the underlying SQLite handle (e.g. for diagnostics or query plan checks). */
   async raw(): Promise<SqliteHandle> {
-    const mirror = await this.ensureCurrentMirror();
-    const handle = await mirror.raw();
-    this.recordOpenedFileId();
-    return handle;
+    return await this.withCurrentMirror((mirror) => mirror.raw());
   }
 
   /**
@@ -928,15 +919,16 @@ export class MetMirrorService {
           },
         );
       }
-      if (this.mirror) await this.resetMirror();
+      if (this.mirror && this.activeMirrorOps === 0) await this.resetMirror();
       return undefined;
     }
     if (!stat.isFile() || stat.size === 0) {
-      if (this.mirror) await this.resetMirror();
+      if (this.mirror && this.activeMirrorOps === 0) await this.resetMirror();
       return undefined;
     }
     if (
       this.mirror &&
+      this.activeMirrorOps === 0 &&
       (!this.openedFileId ||
         this.openedFileId.dev !== stat.dev ||
         this.openedFileId.ino !== stat.ino)
@@ -944,9 +936,13 @@ export class MetMirrorService {
       await this.resetMirror();
     }
 
-    try {
-      const mirror = this.requireMirror();
+    const mirror = this.requireMirror();
+    if (this.activeMirrorOps === 0) {
       this.openedFileId = { dev: stat.dev, ino: stat.ino };
+    }
+    this.activeMirrorOps += 1;
+    let shouldReset = false;
+    try {
       const status = await mirror.status();
       ctx.signal.throwIfAborted();
 
@@ -966,8 +962,13 @@ export class MetMirrorService {
       ctx.log.warning('Local Met Open Access mirror unavailable; returning bare object IDs', {
         error: error instanceof Error ? error.message : String(error),
       });
-      await this.resetMirror();
+      shouldReset = true;
       return undefined;
+    } finally {
+      this.activeMirrorOps -= 1;
+      if (shouldReset && this.activeMirrorOps === 0) {
+        await this.resetMirror();
+      }
     }
   }
 
@@ -1133,16 +1134,40 @@ export class MetMirrorService {
   }
 
   /**
-   * Ensure any already-open handle still points at the current inode at
+   * Run a store operation against the current mirror handle while holding an
+   * active-op slot so concurrent callers cannot close and reset the handle
+   * mid-operation (for example during an in-flight `init()` or `refresh()`).
+   */
+  private async withCurrentMirror<T>(
+    operation: (mirror: Mirror) => Promise<T>,
+    recordOnError = false,
+  ): Promise<T> {
+    const mirror = await this.ensureCurrentMirror();
+    let succeeded = false;
+    try {
+      const result = await operation(mirror);
+      succeeded = true;
+      return result;
+    } finally {
+      if (succeeded || recordOnError) {
+        this.recordOpenedFileId();
+      }
+      this.activeMirrorOps -= 1;
+    }
+  }
+
+  /**
+   * Ensure any already-open idle handle still points at the current inode at
    * `this.mirrorPath`, closing and resetting it when the file was replaced,
    * unlinked, or changed to a non-file. Leaves unopened mirrors untouched so
-   * first-open creation semantics stay intact.
+   * first-open creation semantics stay intact, and claims an active-op slot
+   * synchronously before returning so concurrent calls share the handle.
    */
   private async ensureCurrentMirror(): Promise<Mirror> {
     if (this.mirrorPath === undefined) {
       throw new Error('MET_MIRROR_PATH is not configured.');
     }
-    if (this.mirror) {
+    if (this.mirror && this.activeMirrorOps === 0) {
       let current: Stats | undefined;
       try {
         current = statSync(this.mirrorPath);
@@ -1158,7 +1183,9 @@ export class MetMirrorService {
         await this.resetMirror();
       }
     }
-    return this.requireMirror();
+    const mirror = this.requireMirror();
+    this.activeMirrorOps += 1;
+    return mirror;
   }
 
   private requireMirror(): Mirror {
@@ -1241,7 +1268,7 @@ export class MetMirrorService {
   }
 
   private recordOpenedFileId(): void {
-    if (this.mirrorPath === undefined) return;
+    if (this.mirrorPath === undefined || this.mirror === undefined) return;
     try {
       const stat = statSync(this.mirrorPath);
       if (stat.isFile()) {

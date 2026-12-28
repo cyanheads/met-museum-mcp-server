@@ -1762,4 +1762,85 @@ describe('MetMirrorService against real SQLite', () => {
     expect(refresh2.pagesFetched).toBe(0);
     expect(stub.counts.csv).toBe(1);
   }, 15_000);
+
+  it('keeps an active handle open for concurrent lookupRows(), status(), and refresh() during an in-flight init() (#79)', async () => {
+    const dir = createTempDir();
+    const mirrorPath = join(dir, 'concurrent-init.sqlite');
+    const firstChunkDelivered = Promise.withResolvers<void>();
+    const releaseCsv = Promise.withResolvers<void>();
+    const pointer = makeLfsPointer(REPRO_SAMPLE_BYTES).pointer;
+    const atomXml = makeAtomXml('2026-12-28T13:05:52Z');
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+      );
+      if (url.hostname === 'raw.example.test') {
+        return new Response(pointer, { status: 200 });
+      }
+      if (url.hostname === 'github.example.test') {
+        return new Response(atomXml, { status: 200 });
+      }
+      if (url.hostname === 'media.example.test') {
+        let sent = false;
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(REPRO_SAMPLE_BYTES.subarray(0, 1_500));
+              firstChunkDelivered.resolve();
+              return;
+            }
+            await releaseCsv.promise;
+            controller.enqueue(REPRO_SAMPLE_BYTES.subarray(1_500));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }
+      throw new Error(`Unexpected test fetch: ${url.href}`);
+    };
+
+    const service = trackService(
+      new MetMirrorService({ mirrorPath, urls: TEST_URLS, fetchImpl, pageSize: 2 }),
+    );
+    const mockCtx = createMockContext();
+    const warnSpy = vi.fn();
+    const ctx = { log: { ...mockCtx.log, warning: warnSpy }, signal: mockCtx.signal };
+
+    const initPromise = service.init();
+    try {
+      await firstChunkDelivered.promise;
+
+      // While init() holds the SQLite handle mid-stream, concurrent calls must not
+      // close and reset it out from under the active sync.
+      expect(await service.lookupRows([1], ctx)).toBeUndefined();
+      const midStatus = await service.status();
+      expect(midStatus.ready).toBe(false);
+      expect(midStatus.status).toBe('in_progress');
+      await expect(service.refresh()).rejects.toMatchObject({
+        data: { reason: 'sync_locked' },
+      });
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      releaseCsv.resolve();
+    }
+
+    const initRes = await initPromise;
+    expect(initRes.recordsApplied).toBe(11);
+    expect(initRes.total).toBe(11);
+
+    // Concurrent reads on a fresh instance pointing at the ready mirror must share
+    // the handle without resetting it mid-open.
+    const freshReader = trackService(new MetMirrorService({ mirrorPath }));
+    const [status, integrity, lookup] = await Promise.all([
+      freshReader.status(),
+      freshReader.integrityCheck(),
+      freshReader.lookupRows([1], ctx),
+    ]);
+    expect(status.ready).toBe(true);
+    expect(integrity.ok).toBe(true);
+    expect(lookup?.rows[0]?.objectID).toBe(1);
+    expect(warnSpy).not.toHaveBeenCalled();
+  }, 15_000);
 });
