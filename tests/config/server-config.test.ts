@@ -142,7 +142,7 @@ describe('MET_MIRROR_PATH (#71)', () => {
 });
 
 describe('MET_MIRROR_REFRESH_CRON (#71)', () => {
-  it('defaults to Mondays at 15:00 UTC when unset or blank', async () => {
+  it('defaults to Mondays at 15:00 when unset or blank', async () => {
     const { DEFAULT_MIRROR_REFRESH_CRON, getServerConfig } = await loadConfig(
       undefined,
       undefined,

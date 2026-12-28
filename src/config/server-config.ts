@@ -11,8 +11,9 @@ import { validate as isValidCron } from 'node-cron';
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 /**
- * Default schedule for automatic HTTP mirror refreshes: Mondays at 15:00 UTC,
- * about two hours after the Met's weekly Monday Open Access CSV commit (~13:06 UTC).
+ * Default schedule for automatic HTTP mirror refreshes: Mondays at 15:00 in the
+ * host's time zone, which is UTC in the Docker image. In UTC that is about two
+ * hours after the Met's weekly Monday Open Access CSV commit (~13:06 UTC).
  */
 export const DEFAULT_MIRROR_REFRESH_CRON = '0 15 * * 1';
 
@@ -87,7 +88,7 @@ const ServerConfigSchema = z.object({
       return value;
     })
     .describe(
-      'Cron schedule for automatic HTTP mirror refreshes (default "0 15 * * 1", Mondays 15:00 UTC). Set to "off", "false", or "disabled" to disable scheduled refreshes when MET_MIRROR_PATH is set. Ignored on stdio.',
+      'Cron schedule for automatic HTTP mirror refreshes (default "0 15 * * 1", Mondays 15:00), read in the host\'s time zone. Set to "off", "false", or "disabled" to disable scheduled refreshes when MET_MIRROR_PATH is set. Ignored on stdio.',
     ),
 });
 
