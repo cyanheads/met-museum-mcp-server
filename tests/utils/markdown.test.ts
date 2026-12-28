@@ -11,6 +11,53 @@ import { describe, expect, it } from 'vitest';
 import { isHttpUrl } from '@/utils/markdown.js';
 import { readMarkdownText } from '../helpers/read-markdown-text.js';
 
+/** The thread's own CPU time in ms, never wall clock, which counts other work. */
+const cpuMs = () => {
+  const { user, system } = process.threadCpuUsage();
+  return (user + system) / 1000;
+};
+
+/**
+ * CPU per call: the least of three measurements (a GC pause only ever adds
+ * time), each repeating the call until 2 ms have run, so a small input is
+ * timed over a batch.
+ */
+const perCallMs = (fn: (text: string) => unknown, text: string) => {
+  let least = Number.POSITIVE_INFINITY;
+  for (let round = 0; round < 3; round++) {
+    const start = cpuMs();
+    let calls = 0;
+    let elapsed = 0;
+    do {
+      fn(text);
+      calls++;
+      elapsed = cpuMs() - start;
+    } while (elapsed < 2);
+    least = Math.min(least, elapsed / calls);
+  }
+  return least;
+};
+
+/** CPU allowed per call for each 1,000 characters, several times what one costs. */
+const MS_PER_THOUSAND_CHARS = 2;
+const SMALLEST = 5_000;
+/** 64 times SMALLEST: a linear scan's cost grows 64-fold across it, a quadratic one's 4,096-fold. */
+const LARGEST = 320_000;
+
+/** Verify `fn` scales linearly across `SMALLEST..LARGEST` in thread CPU time. */
+function assertLinearTime(fn: (text: string) => unknown, make: (n: number) => string): void {
+  let ratio = 0;
+  for (let chars = SMALLEST; chars <= LARGEST; chars *= 2) {
+    // The baseline is timed again beside each size, so a drift in CPU speed moves both.
+    const baseline = perCallMs(fn, make(SMALLEST));
+    const cost = perCallMs(fn, make(chars));
+    // Checked before the next doubling, so a super-linear function fails at the first size it outgrows.
+    expect(cost, `${chars} characters`).toBeLessThan(MS_PER_THOUSAND_CHARS * (chars / 1_000));
+    ratio = cost / baseline;
+  }
+  expect(ratio).toBeLessThan(4 * (LARGEST / SMALLEST));
+}
+
 /**
  * The framework escaper that every upstream prose field in `met_get_object` and
  * `met_list_departments`, plus `met_search_collections`' notice trailer, renders
@@ -136,37 +183,6 @@ describe('escapeMarkdownInline', () => {
   });
 
   describe('linear time', () => {
-    /** The thread's own CPU time in ms, never wall clock, which counts other work. */
-    const cpuMs = () => {
-      const { user, system } = process.threadCpuUsage();
-      return (user + system) / 1000;
-    };
-    /**
-     * CPU per call: the least of three measurements (a GC pause only ever adds
-     * time), each repeating the call until 2 ms have run, so a small input is
-     * timed over a batch.
-     */
-    const perCallMs = (text: string) => {
-      let least = Number.POSITIVE_INFINITY;
-      for (let round = 0; round < 3; round++) {
-        const start = cpuMs();
-        let calls = 0;
-        let elapsed = 0;
-        do {
-          escapeMarkdownInline(text);
-          calls++;
-          elapsed = cpuMs() - start;
-        } while (elapsed < 2);
-        least = Math.min(least, elapsed / calls);
-      }
-      return least;
-    };
-    /** CPU allowed per call for each 1,000 characters, several times what one costs. */
-    const MS_PER_THOUSAND_CHARS = 2;
-    const SMALLEST = 5_000;
-    /** 64 times SMALLEST: a linear escaper's cost grows 64-fold across it, a quadratic one's 4,096-fold. */
-    const LARGEST = 320_000;
-
     it.each([
       ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(n / 4)}\ny`],
       ['breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
@@ -174,16 +190,7 @@ describe('escapeMarkdownInline', () => {
     ])(
       'runs in linear time on %s',
       (_label, make) => {
-        let ratio = 0;
-        for (let chars = SMALLEST; chars <= LARGEST; chars *= 2) {
-          // The baseline is timed again beside each size, so a drift in CPU speed moves both.
-          const baseline = perCallMs(make(SMALLEST));
-          const cost = perCallMs(make(chars));
-          // Checked before the next doubling, so a super-linear escaper fails at the first size it outgrows.
-          expect(cost, `${chars} characters`).toBeLessThan(MS_PER_THOUSAND_CHARS * (chars / 1_000));
-          ratio = cost / baseline;
-        }
-        expect(ratio).toBeLessThan(4 * (LARGEST / SMALLEST));
+        assertLinearTime(escapeMarkdownInline, make);
       },
       0,
     );
@@ -194,8 +201,28 @@ describe('isHttpUrl', () => {
   it.each([
     ['https', 'https://www.wikidata.org/wiki/Q5582'],
     ['http', 'http://vocab.getty.edu/page/ulan/500115588'],
+    ['Met object URL', 'https://www.metmuseum.org/art/collection/search/341362'],
+    ['Getty AAT URL', 'http://vocab.getty.edu/page/aat/300025928'],
     ['a query string and fragment', 'https://example.com/a?b=c#d'],
+    ['percent-encoding and entity-shaped query', 'https://example.com/a%20b?x=1&amp;y=2#sec'],
     ['an uppercase scheme', 'HTTPS://example.com/'],
+    ['a mixed-case scheme', 'Http://example.com/a'],
+    [
+      'balanced parentheses (Wikipedia disambiguation)',
+      'https://en.wikipedia.org/wiki/Venus_(mythology)',
+    ],
+    [
+      'balanced parentheses (Met image filename)',
+      'https://images.metmuseum.org/CRDImages/dp/original/DP(1).jpg',
+    ],
+    ['nested balanced parentheses', 'https://example.com/a((b)c)(d)'],
+    ['an IPv6 authority', 'https://[::1]:8080/path'],
+    ['non-whitespace Unicode', 'https://example.com/café'],
+    [
+      'bracket and balanced-paren characters delimited at render',
+      'https://example.com/[go](https://evil.example)',
+    ],
+    ['asterisk characters delimited at render', 'https://example.com/a*b*c'],
   ])('accepts %s destination', (_label, input) => {
     expect(isHttpUrl(input)).toBe(true);
   });
@@ -207,6 +234,15 @@ describe('isHttpUrl', () => {
     ['whitespace', '   '],
     ['a scheme-relative reference', '//example.com/a'],
     ['a site-relative path', '/art/collection/search/288322'],
+    ['schemeless-authority http:foo', 'http:foo'],
+    ['schemeless-authority https:foo', 'https:foo'],
+    ['uppercase schemeless-authority HTTP:foo', 'HTTP:foo'],
+    ['single-slash http:/foo', 'http:/foo'],
+    ['single-slash https:/foo', 'https:/foo'],
+    ['empty-authority triple-slash http:///path', 'http:///path'],
+    ['empty-authority triple-slash https:///path', 'https:///path'],
+    ['empty-authority quad-slash http:////example.com', 'http:////example.com'],
+    ['bare https:// with no host', 'https://'],
   ])('rejects %s', (_label, input) => {
     expect(isHttpUrl(input)).toBe(false);
   });
@@ -221,8 +257,6 @@ describe('isHttpUrl', () => {
   });
 
   it('rejects a value that would close the link destination early', () => {
-    // Trusted as a destination, this ends the server's own `[label](` and opens
-    // an attacker-controlled link plus trailing emphasis.
     expect(isHttpUrl('a) [go](https://evil.example')).toBe(false);
   });
 
@@ -235,26 +269,112 @@ describe('isHttpUrl', () => {
     ['CR', 'https://example.com/a\rb'],
     ['CRLF with a heading marker', 'https://example.com/a\r\n# inject'],
     ['trailing CRLF', 'https://example.com/a\r\n'],
-  ])(
-    'rejects a URL carrying %s so line breaks cannot reach a link destination (#73)',
-    (_label, input) => {
-      // WHATWG URL.parse strips ASCII CR/LF before validating, so an unguarded
-      // check would pass a multi-line string straight into content[].
-      expect(isHttpUrl(input)).toBe(false);
-    },
-  );
+    ['interior space', 'https://example.com/a b'],
+    ['leading space', ' https://example.com/a'],
+    ['trailing space', 'https://example.com/a '],
+    ['interior tab with quoted text', 'https://example.com/a\t"injected"'],
+    ['leading tab', '\thttps://example.com/a'],
+    ['trailing tab', 'https://example.com/a\t'],
+    ['space with quoted text', 'https://example.com/a "injected"'],
+    ['NBSP (U+00A0)', 'https://example.com/a\u00a0b'],
+    ['Ogham space mark (U+1680)', 'https://example.com/a\u1680b'],
+    ['en quad (U+2000)', 'https://example.com/a\u2000b'],
+    ['line separator (U+2028)', 'https://example.com/a\u2028b'],
+    ['paragraph separator (U+2029)', 'https://example.com/a\u2029b'],
+    ['narrow NBSP (U+202F)', 'https://example.com/a\u202fb'],
+    ['medium mathematical space (U+205F)', 'https://example.com/a\u205fb'],
+    ['ideographic space (U+3000)', 'https://example.com/a\u3000b'],
+    ['BOM (U+FEFF)', 'https://example.com/a\ufeffb'],
+    ['leading NBSP', '\u00a0https://example.com/a'],
+    ['trailing ideographic space', 'https://example.com/a\u3000'],
+  ])('rejects a URL carrying whitespace or line break (%s)', (_label, input) => {
+    expect(isHttpUrl(input)).toBe(false);
+  });
+
+  it('rejects every ASCII control character (0x00–0x1F and 0x7F) in interior, leading, and trailing positions', () => {
+    const controlCodes = [...Array.from({ length: 0x20 }, (_, i) => i), 0x7f];
+    const accepted: string[] = [];
+    for (const code of controlCodes) {
+      const ch = String.fromCharCode(code);
+      for (const [pos, candidate] of [
+        ['interior', `https://example.com/a${ch}b`],
+        ['leading', `${ch}https://example.com/a`],
+        ['trailing', `https://example.com/a${ch}`],
+      ] as const) {
+        if (isHttpUrl(candidate)) {
+          accepted.push(`${pos} 0x${code.toString(16).padStart(2, '0')}`);
+        }
+      }
+    }
+    expect(accepted).toEqual([]);
+  });
+
+  it.each([
+    ['HTML open angle bracket', 'https://example.com/<script>alert(1)</script>'],
+    ['embedded angle-bracket URL', 'https://example.com/<https://evil.example>'],
+    ['lone less-than', 'https://example.com/a<b'],
+    ['lone greater-than', 'https://example.com/a>b'],
+    ['trailing backslash', 'https://example.com/a\\'],
+    ['interior backslash', 'https://example.com/a\\b'],
+    ['space and closing paren', 'https://example.com/a) [go](https://evil.example'],
+    ['space-free closing paren', 'https://example.com/a)[go](https://evil.example)'],
+    ['closing paren with emphasis', 'https://example.com/a)*bold*'],
+    ['unclosed open paren', 'https://example.com/a(b'],
+    ['stray close paren', 'https://example.com/a)b'],
+    ['reversed parens', 'https://example.com/)('],
+    ['extra open paren', 'https://example.com/((a)'],
+    ['extra close paren', 'https://example.com/(a))'],
+  ])('rejects a URL carrying %s', (_label, input) => {
+    expect(isHttpUrl(input)).toBe(false);
+  });
+
+  it.each([
+    ['balanced parens + tab', 'https://example.com/a(b)\tc'],
+    ['balanced parens + space', 'https://example.com/a(b) c'],
+    ['balanced parens + less-than', 'https://example.com/a(b)<c'],
+    ['balanced parens + greater-than', 'https://example.com/a(b)>c'],
+    ['balanced parens + trailing backslash', 'https://example.com/a(b)\\'],
+    ['balanced parens + leading control', '\x01https://example.com/a(b)'],
+    ['balanced parens + NBSP', 'https://example.com/a(b)\u00a0c'],
+  ])('rejects combined disallowed input (%s)', (_label, input) => {
+    expect(isHttpUrl(input)).toBe(false);
+  });
 
   it('sends everything it rejects through the prose escaper intact', () => {
     // The two halves compose: whatever is not a destination is escaped text.
-    const value = 'a) [go](https://evil.example';
-    expect(isHttpUrl(value)).toBe(false);
-    expect(escapeMarkdownInline(value)).toBe('a) \\[go\\](https://evil.example');
+    const cases = [
+      'a) [go](https://evil.example',
+      'https://example.com/a) [go](https://evil.example',
+      'https://example.com/a\t"injected"',
+      'https://example.com/a\\',
+      'https://example.com/<script>alert(1)</script>',
+      'https://example.com/a\r\n# inject',
+    ];
+    for (const value of cases) {
+      expect(isHttpUrl(value)).toBe(false);
+      expect(readMarkdownText(`**URL:** ${escapeMarkdownInline(value)}`)).toBe(`URL: ${value}`);
+    }
+  });
 
-    const multilineUrl = 'https://example.com/a\r\n# inject';
-    expect(isHttpUrl(multilineUrl)).toBe(false);
-    expect(escapeMarkdownInline(multilineUrl)).toBe('https://example.com/a&#13;\\\n\\# inject');
-    expect(readMarkdownText(`**URL:** ${escapeMarkdownInline(multilineUrl)}`)).toBe(
-      `URL: ${multilineUrl}`,
+  describe('linear time', () => {
+    it.each([
+      ['repeated unclosed open parentheses', (n: number) => `https://example.com/${'('.repeat(n)}`],
+      [
+        'deeply nested balanced parentheses',
+        (n: number) => `https://example.com/${'('.repeat(n / 2)}${')'.repeat(n / 2)}`,
+      ],
+      ['long URL ending in a break', (n: number) => `https://example.com/${'a'.repeat(n)}\ny`],
+      ['breaks throughout', (n: number) => `https://example.com/${'  \r\n'.repeat(n / 4)}`],
+      [
+        'long URL ending in Unicode whitespace',
+        (n: number) => `https://example.com/${'a'.repeat(n)}\u00a0`,
+      ],
+    ])(
+      'runs in linear time on %s',
+      (_label, make) => {
+        assertLinearTime(isHttpUrl, make);
+      },
+      0,
     );
   });
 });

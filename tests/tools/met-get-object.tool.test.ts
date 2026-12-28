@@ -1638,14 +1638,14 @@ describe('metGetObject', () => {
       expect(text).toContain('\\[Stereographs\\]');
       expect(text).not.toContain(' [Stereographs]');
       // The sibling item's link wrapper and destination survive verbatim.
-      expect(text).toContain('Men [AAT](http://vocab.getty.edu/page/aat/300025928)');
-      expect(text).toContain('[WD](https://www.wikidata.org/wiki/Q8441)');
+      expect(text).toContain('Men [AAT](<http://vocab.getty.edu/page/aat/300025928>)');
+      expect(text).toContain('[WD](<https://www.wikidata.org/wiki/Q8441>)');
     });
 
     it('escapes each constituents[] item independently, URLs untouched', () => {
       const text = renderedText();
       expect(text).toContain('constituentID:1 \\[Unknown\\] (\\*Photographer\\*, \\_female\\_)');
-      expect(text).toContain('[ULAN](http://vocab.getty.edu/page/ulan/500115588)');
+      expect(text).toContain('[ULAN](<http://vocab.getty.edu/page/ulan/500115588>)');
     });
 
     it('leaves the server-written heading and bold labels unescaped', () => {
@@ -2092,17 +2092,17 @@ describe('metGetObject', () => {
     const text = () =>
       (metGetObject.format!({ objects: [urlFieldRecord], failed: [] })[0] as { text: string }).text;
 
-    it('renders a valid http/https value as a link destination, unescaped', () => {
-      expect(text()).toContain('**Image (full):** https://images.metmuseum.org/full.jpg');
-      expect(text()).toContain('[WD](https://www.wikidata.org/wiki/Q8441)');
-      expect(text()).toContain('[ULAN](http://vocab.getty.edu/page/ulan/500125274)');
+    it('renders a valid http/https value as a delimited link destination', () => {
+      expect(text()).toContain('**Image (full):** <https://images.metmuseum.org/full.jpg>');
+      expect(text()).toContain('[WD](<https://www.wikidata.org/wiki/Q8441>)');
+      expect(text()).toContain('[ULAN](<http://vocab.getty.edu/page/ulan/500125274>)');
     });
 
     it('renders a non-URL value as visible text instead of a dead link', () => {
       // Object 288322's real ULAN value: `[ULAN]((not assigned))` is a dead link.
       expect(text()).toContain('ULAN: (not assigned)');
       expect(text()).not.toContain('[ULAN]((not assigned))');
-      expect(text()).toContain('https://images.metmuseum.org/alt.jpg, (not assigned)');
+      expect(text()).toContain('<https://images.metmuseum.org/alt.jpg>, (not assigned)');
     });
 
     it('renders an empty value as a placeholder, never an empty destination', () => {
@@ -2124,6 +2124,276 @@ describe('metGetObject', () => {
     it('neutralizes a full link value rendered in a bare position', () => {
       expect(text()).toContain('**URL:** \\[Met\\](https://evil.example)');
       expect(text()).toContain('**Wikidata:** \\[wd\\](https://evil.example)');
+    });
+
+    it('keeps structuredContent byte-identical across all nine URL-shaped fields', async () => {
+      const rawRecord: RecordOutput = {
+        ...sampleRecord,
+        objectID: 345205,
+        objectURL: 'https://example.com/a) [go](https://evil.example',
+        primaryImage: 'https://images.metmuseum.org/CRDImages/dp/original/DP(1).jpg',
+        primaryImageSmall: 'https://example.com/a\t"injected"',
+        additionalImages: [
+          'https://example.com/[go](https://evil.example)',
+          'https://example.com/<script>alert(1)</script>',
+        ],
+        objectWikidata_URL: 'https://example.com/a*b*c',
+        tags: [
+          {
+            term: 'Venus',
+            AAT_URL: 'https://example.com/a\\',
+            Wikidata_URL: 'https://en.wikipedia.org/wiki/Venus_(mythology)',
+          },
+        ],
+        constituents: [
+          {
+            constituentID: 78529,
+            role: 'Author',
+            name: 'Robert Williams Buchanan',
+            constituentULAN_URL: '(not assigned)',
+            constituentWikidata_URL: 'http:foo',
+            gender: '',
+          },
+        ],
+      };
+      mockRecords([rawRecord]);
+      const called = await runToolContract(metGetObject, { objectIDs: [345205] });
+      const returned = (called.structuredContent as { objects: RecordOutput[] }).objects[0]!;
+
+      expect(returned.objectURL).toBe(rawRecord.objectURL);
+      expect(returned.primaryImage).toBe(rawRecord.primaryImage);
+      expect(returned.primaryImageSmall).toBe(rawRecord.primaryImageSmall);
+      expect(returned.additionalImages).toEqual(rawRecord.additionalImages);
+      expect(returned.objectWikidata_URL).toBe(rawRecord.objectWikidata_URL);
+      expect(returned.tags).toEqual(rawRecord.tags);
+      expect(returned.constituents).toEqual(rawRecord.constituents);
+    });
+  });
+
+  describe('format — URL delimiting and destination validation (#77)', () => {
+    /** Flatten every inline child token produced by a CommonMark parse of `text`. */
+    const inlineTokensOf = (text: string) =>
+      commonmark
+        .parse(text, {})
+        .flatMap((token) => (token.type === 'inline' ? (token.children ?? []) : []));
+
+    const DISALLOWED_INLINE_TYPES = new Set([
+      'link_open',
+      'image',
+      'html_inline',
+      'em_open',
+      'code_inline',
+    ]);
+
+    it('renders valid labeled URLs via markdownLink with exact href, no title, and preserved &amp;', () => {
+      const deepBalancedUrl = `https://example.com/${'('.repeat(40)}x${')'.repeat(40)}`;
+      const entityQueryUrl = 'https://example.com/a?x=1&amp;y=2';
+      const wikiUrl = 'https://en.wikipedia.org/wiki/Venus_(mythology)';
+      const ulanUrl = 'http://vocab.getty.edu/page/ulan/500021656';
+
+      const text = renderText({
+        ...sparseRecord,
+        objectID: 7701,
+        tags: [
+          { term: 'Venus', AAT_URL: entityQueryUrl, Wikidata_URL: wikiUrl },
+          { term: 'Nested', AAT_URL: deepBalancedUrl, Wikidata_URL: '' },
+        ],
+        constituents: [
+          {
+            constituentID: 1,
+            role: 'Author',
+            name: 'Robert Williams Buchanan',
+            constituentULAN_URL: '(not assigned)',
+            constituentWikidata_URL: 'https://www.wikidata.org/wiki/Q5589250',
+            gender: '',
+          },
+          {
+            constituentID: 2,
+            role: 'Artist',
+            name: 'Henry Inman',
+            constituentULAN_URL: ulanUrl,
+            constituentWikidata_URL: '',
+            gender: '',
+          },
+        ],
+      });
+
+      expect(text).toContain('[AAT](<https://example.com/a?x=1\\&amp;y=2>)');
+      expect(text).toContain(`[WD](<${wikiUrl}>)`);
+      expect(text).toContain(`[AAT](<${deepBalancedUrl}>)`);
+      expect(text).toContain(
+        'constituentID:1 Robert Williams Buchanan (Author, [WD](<https://www.wikidata.org/wiki/Q5589250>), ULAN: (not assigned))',
+      );
+      expect(text).not.toContain('ULAN ((not assigned))');
+      expect(text).toContain(`[ULAN](<${ulanUrl}>)`);
+
+      const inline = inlineTokensOf(text);
+      const links = inline.filter((t) => t.type === 'link_open');
+      expect(links.map((t) => t.attrGet('href'))).toEqual([
+        entityQueryUrl,
+        wikiUrl,
+        deepBalancedUrl,
+        'https://www.wikidata.org/wiki/Q5589250',
+        ulanUrl,
+      ]);
+      expect(links.every((t) => t.attrGet('title') === null)).toBe(true);
+      expect(
+        inline.filter((t) => t.type !== 'link_open' && DISALLOWED_INLINE_TYPES.has(t.type)),
+      ).toEqual([]);
+    });
+
+    it('wraps valid bare URL fields as CommonMark autolinks, preventing inline markup injection', () => {
+      const linkShape = 'https://example.com/[go](https://evil.example)';
+      const imageShape = 'https://example.com/![x](https://evil.example/x.png)';
+      const emphasisShape = 'https://example.com/a*b*c';
+      const codeShape = 'https://example.com/a`b`c';
+      const entityShape = 'https://example.com/a?x=1&amp;y=2';
+      const parenImage = 'https://images.metmuseum.org/CRDImages/dp/original/DP(1).jpg';
+
+      const text = renderText({
+        ...sparseRecord,
+        objectID: 7702,
+        objectURL: linkShape,
+        primaryImage: parenImage,
+        primaryImageSmall: imageShape,
+        additionalImages: [emphasisShape, codeShape],
+        objectWikidata_URL: entityShape,
+      });
+
+      expect(lineOf(text, '**URL:**')).toBe(`**URL:** <${linkShape}>`);
+      expect(lineOf(text, '**Image (full):**')).toBe(`**Image (full):** <${parenImage}>`);
+      expect(lineOf(text, '**Image (small):**')).toBe(`**Image (small):** <${imageShape}>`);
+      expect(lineOf(text, '**Additional images (2):**')).toBe(
+        `**Additional images (2):** <${emphasisShape}>, <${codeShape}>`,
+      );
+      expect(lineOf(text, '**Wikidata:**')).toBe(`**Wikidata:** <${entityShape}>`);
+
+      const inline = inlineTokensOf(text);
+      const links = inline.filter((t) => t.type === 'link_open');
+      expect(links).toHaveLength(6);
+      expect(links.map((t) => t.attrGet('href'))).toEqual([
+        'https://example.com/%5Bgo%5D(https://evil.example)',
+        parenImage,
+        'https://example.com/!%5Bx%5D(https://evil.example/x.png)',
+        emphasisShape,
+        'https://example.com/a%60b%60c',
+        entityShape,
+      ]);
+      expect(
+        inline.filter((t) => t.type !== 'link_open' && DISALLOWED_INLINE_TYPES.has(t.type)),
+      ).toEqual([]);
+    });
+
+    it.each([
+      ['space + closing paren breakout', 'https://example.com/a) [go](https://evil.example'],
+      ['space-free closing paren breakout', 'https://example.com/a)[go](https://evil.example)'],
+      ['closing paren + emphasis', 'https://example.com/a)*bold*'],
+      ['unclosed open paren', 'https://example.com/a(b'],
+      ['tab + quoted title', 'https://example.com/a\t"injected"'],
+      ['trailing backslash', 'https://example.com/a\\'],
+      ['HTML script tag', 'https://example.com/<script>alert(1)</script>'],
+      ['embedded angle-bracket URL', 'https://example.com/<https://evil.example>'],
+      ['leading space', ' https://example.com/a'],
+      ['trailing space', 'https://example.com/a '],
+      ['interior NUL control', 'https://example.com/a\x00b'],
+      ['interior unit separator (0x1F)', 'https://example.com/a\x1fb'],
+      ['interior DEL control (0x7F)', 'https://example.com/a\x7fb'],
+      ['interior NBSP (U+00A0)', 'https://example.com/a\u00a0b'],
+      ['schemeless-authority http:foo', 'http:foo'],
+      ['schemeless-authority https:foo', 'https:foo'],
+    ])(
+      'neutralizes rejected %s across all nine URL-shaped fields with zero live CommonMark tokens',
+      (_label, payload) => {
+        const text = renderText({
+          ...sparseRecord,
+          objectID: 7703,
+          objectURL: payload,
+          primaryImage: payload,
+          primaryImageSmall: payload,
+          additionalImages: [payload],
+          objectWikidata_URL: payload,
+          tags: [{ term: 'Tag', AAT_URL: payload, Wikidata_URL: payload }],
+          constituents: [
+            {
+              constituentID: 1,
+              role: 'Artist',
+              name: 'Test',
+              constituentULAN_URL: payload,
+              constituentWikidata_URL: payload,
+              gender: '',
+            },
+          ],
+        });
+
+        expect(blocksOf(text)).toEqual(['heading', 'paragraph', 'paragraph']);
+        const liveTokens = inlineTokensOf(text).filter((t) => DISALLOWED_INLINE_TYPES.has(t.type));
+        expect(liveTokens).toEqual([]);
+
+        const expectedPayload = payload.replace(/\0/g, '\ufffd');
+        const readBack = readMarkdownText(text);
+        expect(readBack).toContain(`URL: ${expectedPayload}`);
+        expect(readBack).toContain(`Image (full): ${expectedPayload}`);
+        expect(readBack).toContain(`Image (small): ${expectedPayload}`);
+        expect(readBack).toContain(`Additional images (1): ${expectedPayload}`);
+        expect(readBack).toContain(`Wikidata: ${expectedPayload}`);
+        expect(readBack).toContain(`Tag AAT: ${expectedPayload} WD: ${expectedPayload}`);
+        expect(readBack).toContain(
+          `constituentID:1 Test (Artist, WD: ${expectedPayload}, ULAN: ${expectedPayload})`,
+        );
+      },
+    );
+
+    it('renders mixed valid and rejected entries independently within multi-item arrays', () => {
+      const validParen = 'https://images.metmuseum.org/CRDImages/dp/original/DP(1).jpg';
+      const breakout = 'https://example.com/a) [go](https://evil.example';
+      const tabTitle = 'https://example.com/a\t"injected"';
+
+      const text = renderText({
+        ...sparseRecord,
+        objectID: 7704,
+        additionalImages: [validParen, breakout, '(not assigned)'],
+        tags: [
+          {
+            term: 'First',
+            AAT_URL: 'http://vocab.getty.edu/page/aat/300025928',
+            Wikidata_URL: tabTitle,
+          },
+          {
+            term: 'Second',
+            AAT_URL: breakout,
+            Wikidata_URL: 'https://en.wikipedia.org/wiki/Venus_(mythology)',
+          },
+        ],
+        constituents: [
+          {
+            constituentID: 1,
+            role: 'Artist',
+            name: 'Valid',
+            constituentULAN_URL: 'http://vocab.getty.edu/page/ulan/500095072',
+            constituentWikidata_URL: breakout,
+            gender: '',
+          },
+          {
+            constituentID: 2,
+            role: 'Editor',
+            name: 'Unassigned',
+            constituentULAN_URL: '(not assigned)',
+            constituentWikidata_URL: 'https://www.wikidata.org/wiki/Q51861749',
+            gender: '',
+          },
+        ],
+      });
+
+      const links = inlineTokensOf(text).filter((t) => t.type === 'link_open');
+      expect(links.map((t) => t.attrGet('href'))).toEqual([
+        validParen,
+        'http://vocab.getty.edu/page/aat/300025928',
+        'https://en.wikipedia.org/wiki/Venus_(mythology)',
+        'http://vocab.getty.edu/page/ulan/500095072',
+        'https://www.wikidata.org/wiki/Q51861749',
+      ]);
+      expect(links.every((t) => t.attrGet('title') === null)).toBe(true);
+      expect(text).toContain('ULAN: (not assigned)');
     });
   });
 
@@ -2158,7 +2428,7 @@ describe('metGetObject', () => {
        * as they would on any call.
        */
       const DEFAULT_OFF_TEXT =
-        '## (Untitled) — Object 437403\n**isPublicDomain:** Yes (CC0) | **hasCC0Image:** Yes | **isHighlight:** No | **isTimelineWork:** No\n**Artist:** — | **Artist role:** —\n**Nationality:** —\n**Artist dates:** —\n**Department:** — | **departmentId:** — | **Object name:** — | **Classification:** —\n**Date:** — (0–0)\n**Medium:** —\n**Dimensions:** —\n**Culture:** —\n**Period:** —\n**Dynasty:** —\n**Reign:** —\n**Portfolio:** —\n**Geography:** —\n**Measurements:** —\n**Accession:** — | **Accession year:** —\n**Credit:** —\n**Rights:** —\n**Metadata date:** —\n**Gallery:** —\n**URL:** —\n**Image (full):** https://images.metmuseum.org/CRDImages/ep/original/DP437403.jpg\n**Image (small):** https://images.metmuseum.org/CRDImages/ep/web-large/DP437403.jpg\n**Additional images:** —\n**Wikidata:** —\n**Tags:** —\n**Constituents:** —\n\n## (Untitled) — Object 488978\n**isPublicDomain:** No | **hasCC0Image:** No | **isHighlight:** No | **isTimelineWork:** No\n**Artist:** — | **Artist role:** —\n**Nationality:** —\n**Artist dates:** —\n**Department:** — | **departmentId:** — | **Object name:** — | **Classification:** —\n**Date:** — (0–0)\n**Medium:** —\n**Dimensions:** —\n**Culture:** —\n**Period:** —\n**Dynasty:** —\n**Reign:** —\n**Portfolio:** —\n**Geography:** —\n**Measurements:** —\n**Accession:** — | **Accession year:** —\n**Credit:** —\n**Rights:** —\n**Metadata date:** —\n**Gallery:** —\n**URL:** —\n**Image (full):** —\n**Image (small):** —\n**Additional images:** —\n**Wikidata:** —\n**Tags:** —\n**Constituents:** —\n\n## Failed Fetches\n- **999:** Object 999 not found in the Met collection — the object endpoint does not serve it, though the search index can still list it. Drop this ID rather than searching for it again.';
+        '## (Untitled) — Object 437403\n**isPublicDomain:** Yes (CC0) | **hasCC0Image:** Yes | **isHighlight:** No | **isTimelineWork:** No\n**Artist:** — | **Artist role:** —\n**Nationality:** —\n**Artist dates:** —\n**Department:** — | **departmentId:** — | **Object name:** — | **Classification:** —\n**Date:** — (0–0)\n**Medium:** —\n**Dimensions:** —\n**Culture:** —\n**Period:** —\n**Dynasty:** —\n**Reign:** —\n**Portfolio:** —\n**Geography:** —\n**Measurements:** —\n**Accession:** — | **Accession year:** —\n**Credit:** —\n**Rights:** —\n**Metadata date:** —\n**Gallery:** —\n**URL:** —\n**Image (full):** <https://images.metmuseum.org/CRDImages/ep/original/DP437403.jpg>\n**Image (small):** <https://images.metmuseum.org/CRDImages/ep/web-large/DP437403.jpg>\n**Additional images:** —\n**Wikidata:** —\n**Tags:** —\n**Constituents:** —\n\n## (Untitled) — Object 488978\n**isPublicDomain:** No | **hasCC0Image:** No | **isHighlight:** No | **isTimelineWork:** No\n**Artist:** — | **Artist role:** —\n**Nationality:** —\n**Artist dates:** —\n**Department:** — | **departmentId:** — | **Object name:** — | **Classification:** —\n**Date:** — (0–0)\n**Medium:** —\n**Dimensions:** —\n**Culture:** —\n**Period:** —\n**Dynasty:** —\n**Reign:** —\n**Portfolio:** —\n**Geography:** —\n**Measurements:** —\n**Accession:** — | **Accession year:** —\n**Credit:** —\n**Rights:** —\n**Metadata date:** —\n**Gallery:** —\n**URL:** —\n**Image (full):** —\n**Image (small):** —\n**Additional images:** —\n**Wikidata:** —\n**Tags:** —\n**Constituents:** —\n\n## Failed Fetches\n- **999:** Object 999 not found in the Met collection — the object endpoint does not serve it, though the search index can still list it. Drop this ID rather than searching for it again.';
 
       it('fetches nothing and adds no field or block, on either surface', async () => {
         mockRecords([cc0Record(437403), { ...sparseRecord, objectID: 488978 }]);

@@ -5,7 +5,7 @@
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import {
   type CallDeadline,
@@ -789,18 +789,20 @@ export const metGetObject = tool('met_get_object', {
      */
     const prose = (v: string) => orDash(escapeMarkdownInline(v));
     /**
-     * A URL-shaped upstream field rendered on its own. Validated rather than
-     * escaped — a backslash inside a destination breaks the link — and anything
-     * that is not a single-line http URL is catalog text, so it renders as prose.
+     * A URL-shaped upstream field rendered on its own. Validated URLs render as
+     * CommonMark autolinks (`<url>`) so inline characters inside the URL cannot
+     * parse as Markdown syntax; anything `isHttpUrl` rejects renders as prose
+     * through `escapeMarkdownInline`.
      */
-    const destination = (v: string) => (isHttpUrl(v) ? v : escapeMarkdownInline(v));
+    const destination = (v: string) => (isHttpUrl(v) ? `<${v}>` : escapeMarkdownInline(v));
     /**
-     * The same field inside the server's own `[label](…)` wrapper. A value that
-     * cannot be a destination keeps its label and renders as visible text, so
+     * The same field inside a labeled link. Validated URLs render through the
+     * framework's `markdownLink` (`[label](<url>)`); anything `isHttpUrl`
+     * rejects keeps its label and renders as visible text (`label: …`), so
      * `(not assigned)` reads honestly instead of as a dead link.
      */
     const labeledLink = (label: string, v: string) =>
-      isHttpUrl(v) ? `[${label}](${v})` : `${label}: ${escapeMarkdownInline(v)}`;
+      isHttpUrl(v) ? markdownLink(label, v) : `${label}: ${escapeMarkdownInline(v)}`;
     const hasLineBreak = (v: string) => /[\r\n]/.test(v);
     /**
      * Trim leading and trailing spaces/tabs only, never `\r` or `\n`, so
