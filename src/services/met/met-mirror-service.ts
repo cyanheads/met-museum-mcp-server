@@ -7,11 +7,13 @@
  * freshness via GitHub's Atom commit feed (falling back to the Commits API,
  * never `media.githubusercontent.com`'s request-time `Last-Modified`), skips
  * unchanged LFS `oid`s on refresh, removes deleted IDs via index-backed
- * snapshot tombstones inside the fenced sync lease, serves fail-soft ID lookups
- * without creating or mutating empty database files on read (reopening
- * automatically across atomic `rename()` replacements and unlinks across all
- * store methods), and schedules HTTP refreshes in a compiled child worker torn
- * down cleanly on shutdown.
+ * snapshot tombstones inside the fenced sync lease, checkpoints the WAL on
+ * completed syncs, serves fail-soft ID lookups without creating or mutating
+ * empty database files on read (reopening automatically across safe `rename()`
+ * replacements and unlinks while refusing to reopen under a stale non-empty
+ * `-wal` sidecar, and keeping client-visible warnings free of filesystem paths
+ * and raw OS/SQLite errors), and schedules HTTP refreshes in a compiled child
+ * worker torn down cleanly on shutdown.
  *
  * @module services/met/met-mirror-service
  */
@@ -19,11 +21,12 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, type Stats, statSync } from 'node:fs';
+import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
-import { McpError } from '@cyanheads/mcp-ts-core/errors';
+import { databaseError, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   defineMirror,
   type Mirror,
@@ -89,17 +92,23 @@ export const MetMirrorRowSchema = z.object({
     .describe('Object type or form name from the Met Open Access export (e.g., "Painting").'),
   artistPrefix: z
     .string()
-    .describe('Lead artist qualifier (e.g., "Style of", "Attributed to"), or "" when unqualified.'),
-  artistDisplayName: z.string().describe('Lead artist display name, or "" when unattributed.'),
+    .describe(
+      'Qualifier for the selected contributor in export order (e.g., "Style of", "Attributed to"), or "" when unqualified.',
+    ),
+  artistDisplayName: z
+    .string()
+    .describe(
+      'Display name of the first non-excluded contributor in Open Access CSV export order, or "" when unattributed. On works with multiple contributors, this can differ from the lead on met_get_object; call met_get_object to confirm the lead attribution.',
+    ),
   artistSuffix: z
     .string()
     .describe(
-      'Text the Met places after artistDisplayName (e.g., "(?)", "(r. 1876–1909)", ", Paris"), or "" when absent.',
+      'Text placed after artistDisplayName for that contributor (e.g., "(?)", "(r. 1876–1909)", ", Paris"), or "" when absent.',
     ),
   artistRole: z
     .string()
     .describe(
-      'Lead attribution role (e.g., "Artist", "Maker", "Patron", "Former Attribution"), or "" when unattributed.',
+      'Role of the selected contributor in export order (e.g., "Artist", "Maker", "Patron", "Former Attribution"), or "" when unattributed.',
     ),
   objectDate: z.string().describe('Display date string for the artwork.'),
   accessionNumber: z.string().describe('Met accession number.'),
@@ -226,9 +235,10 @@ const REQUIRED_CSV_COLUMNS = [
 ] as const;
 
 /**
- * Non-maker roles skipped at slot 0 when selecting the lead attribution from
- * `|`-delimited CSV artist columns, matching the Met Collection API's ordering
- * when a maker appears in a later slot.
+ * Non-maker roles skipped when selecting the lead attribution from
+ * `|`-delimited CSV artist columns. This approximates the Met Collection API's
+ * lead: the export carries no display order, so a work with several contributor
+ * roles can still lead with a different one (345205).
  */
 const NON_MAKER_LEAD_ROLES = new Set([
   'Former Attribution',
@@ -443,6 +453,39 @@ function normalizeCatalogTitle(rawTitle: string, rawDepartment: string): string 
 export function errnoCode(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
   return typeof error.code === 'string' ? error.code : undefined;
+}
+
+interface FileId {
+  dev: number;
+  ino: number;
+}
+
+type StaleWalBlock = { dev: number; ino: number; kind: 'inode' } | { kind: 'any' };
+
+type StaleWalCheckResult =
+  | { blocked: false }
+  | { blocked: true; reason: 'stale_wal'; walSize: number }
+  | { blocked: true; reason: 'wal_stat_error'; walError: unknown };
+
+const SAFE_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Extract a safe POSIX/SQLite code token from `error` or its `cause`, never a message or path. */
+function safeErrorCode(error: unknown): string | undefined {
+  const direct = errnoCode(error);
+  if (direct && SAFE_ERROR_CODE_RE.test(direct)) return direct;
+  if (error instanceof Error && error.cause !== undefined) {
+    const nested = errnoCode(error.cause);
+    if (nested && SAFE_ERROR_CODE_RE.test(nested)) return nested;
+  }
+  return undefined;
+}
+
+function sameFileId(a: FileId, b: FileId): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
 }
 
 function assertHttpUrl(raw: string, flagName: string): string {
@@ -809,7 +852,10 @@ export class MetMirrorService {
   private readonly jobId: string;
 
   private mirror: Mirror | undefined;
-  private openedFileId: { dev: number; ino: number } | undefined;
+  private openedFileId: FileId | undefined;
+  private openedWalFileId: FileId | undefined;
+  private blockedStaleWal: StaleWalBlock | undefined;
+  private pendingReset: Promise<void> | undefined;
   private activeMirrorOps = 0;
   private scheduledJobId: string | undefined;
   private activeRefreshChild: ChildProcess | undefined;
@@ -840,15 +886,7 @@ export class MetMirrorService {
 
   /** Run a full init of the local mirror from the Open Access CSV. */
   async init(signal?: AbortSignal, onProgress?: SyncProgress): Promise<SyncResult> {
-    return await this.withCurrentMirror(
-      (mirror) =>
-        mirror.runSync({
-          mode: 'init',
-          ...(signal ? { signal } : {}),
-          ...(onProgress ? { onProgress } : {}),
-        }),
-      true,
-    );
+    return await this.runSyncWithCheckpoint('init', signal, onProgress);
   }
 
   /**
@@ -856,15 +894,7 @@ export class MetMirrorService {
    * returns immediately without downloading the CSV when the `oid` is unchanged.
    */
   async refresh(signal?: AbortSignal, onProgress?: SyncProgress): Promise<SyncResult> {
-    return await this.withCurrentMirror(
-      (mirror) =>
-        mirror.runSync({
-          mode: 'refresh',
-          ...(signal ? { signal } : {}),
-          ...(onProgress ? { onProgress } : {}),
-        }),
-      true,
-    );
+    return await this.runSyncWithCheckpoint('refresh', signal, onProgress);
   }
 
   /** Current sync status plus parsed `rowsAsOf` (`YYYY-MM-DD`) when available. */
@@ -892,10 +922,12 @@ export class MetMirrorService {
    *
    * Returns `undefined` without creating or mutating any SQLite file when
    * unconfigured, when `objectIDs` is empty, when the path is absent, not a
-   * regular file, or 0 bytes, when the mirror has never completed an init, or
-   * when the store is corrupt/unreadable (logging a warning on non-`ENOENT`
-   * stat errors and store errors). Reopens cleanly on `(dev, ino)` changes from
-   * atomic `rename()` replacements and always rethrows caller cancellation.
+   * regular file, or 0 bytes, when the mirror has never completed an init, when
+   * a leftover non-empty `-wal` sidecar from a replaced/unlinked file blocks
+   * reopening, or when the store is corrupt/unreadable. Server-only diagnostics
+   * log full paths and underlying errors to `this.log`; client-visible warnings
+   * on `ctx.log` omit raw errors and filesystem paths. Always rethrows caller
+   * cancellation.
    */
   async lookupRows(
     objectIDs: readonly number[],
@@ -905,45 +937,72 @@ export class MetMirrorService {
     ctx.signal.throwIfAborted();
     if (objectIDs.length === 0) return undefined;
 
+    while (this.pendingReset) {
+      await this.pendingReset;
+      ctx.signal.throwIfAborted();
+    }
+
     let stat: Stats;
     try {
       stat = statSync(this.mirrorPath);
     } catch (error) {
       const code = errnoCode(error);
-      if (code !== 'ENOENT') {
-        ctx.log.warning(
-          'Local Met Open Access mirror path could not be inspected; returning bare object IDs',
-          {
-            ...(code ? { code } : {}),
-            error: error instanceof Error ? error.message : String(error),
-          },
-        );
+      if (code === 'ENOENT') {
+        if (this.hasIdleMirrorState()) {
+          await this.checkAndWarnStaleWal(undefined, ctx);
+        }
+        return undefined;
       }
-      if (this.mirror && this.activeMirrorOps === 0) await this.resetMirror();
+      const safeCode = safeErrorCode(error);
+      this.log.warning?.(
+        'Local Met Open Access mirror path could not be inspected; returning bare object IDs',
+        this.serverErrorMeta(error, code),
+      );
+      ctx.log.warning(
+        'Local Met Open Access mirror path could not be inspected; returning bare object IDs',
+        safeCode ? { code: safeCode } : undefined,
+      );
+      if (this.mirror && this.activeMirrorOps === 0) {
+        await this.closeIdleMirror(false);
+      }
       return undefined;
-    }
-    if (!stat.isFile() || stat.size === 0) {
-      if (this.mirror && this.activeMirrorOps === 0) await this.resetMirror();
-      return undefined;
-    }
-    if (
-      this.mirror &&
-      this.activeMirrorOps === 0 &&
-      (!this.openedFileId ||
-        this.openedFileId.dev !== stat.dev ||
-        this.openedFileId.ino !== stat.ino)
-    ) {
-      await this.resetMirror();
     }
 
+    if (!stat.isFile() || stat.size === 0) {
+      if (this.hasIdleMirrorState()) {
+        const replacedOrNotFile =
+          !stat.isFile() ||
+          this.blockedStaleWal !== undefined ||
+          (this.openedFileId !== undefined && !sameFileId(stat, this.openedFileId));
+        if (replacedOrNotFile) {
+          await this.checkAndWarnStaleWal(stat.isFile() ? stat : undefined, ctx);
+        } else if (this.mirror) {
+          await this.closeIdleMirror(false);
+        }
+      }
+      return undefined;
+    }
+
+    if (this.hasIdleMirrorState() && (await this.checkAndWarnStaleWal(stat, ctx))) {
+      return undefined;
+    }
+
+    const hadOpenedInode = this.openedFileId !== undefined;
+    const wasOpen = this.mirror !== undefined;
     const mirror = this.requireMirror();
-    if (this.activeMirrorOps === 0) {
-      this.openedFileId = { dev: stat.dev, ino: stat.ino };
+    const preFileId: FileId = { dev: stat.dev, ino: stat.ino };
+    if (this.activeMirrorOps === 0 && !this.openedFileId) {
+      this.openedFileId = preFileId;
     }
     this.activeMirrorOps += 1;
+    let openSucceeded = false;
     let shouldReset = false;
     try {
       const status = await mirror.status();
+      openSucceeded = true;
+      if (!wasOpen || this.openedWalFileId === undefined) {
+        this.recordOpenedFileIds(preFileId);
+      }
       ctx.signal.throwIfAborted();
 
       const parsed = status.checkpoint ? parseCheckpoint(status.checkpoint) : undefined;
@@ -959,15 +1018,21 @@ export class MetMirrorService {
       };
     } catch (error) {
       if (ctx.signal.aborted) throw error;
-      ctx.log.warning('Local Met Open Access mirror unavailable; returning bare object IDs', {
-        error: error instanceof Error ? error.message : String(error),
-      });
+      const safeCode = safeErrorCode(error);
+      this.log.warning?.(
+        'Local Met Open Access mirror unavailable; returning bare object IDs',
+        this.serverErrorMeta(error, safeCode),
+      );
+      ctx.log.warning(
+        'Local Met Open Access mirror unavailable; returning bare object IDs',
+        safeCode ? { code: safeCode } : undefined,
+      );
       shouldReset = true;
       return undefined;
     } finally {
       this.activeMirrorOps -= 1;
       if (shouldReset && this.activeMirrorOps === 0) {
-        await this.resetMirror();
+        await this.closeIdleMirror(!hadOpenedInode && !openSucceeded);
       }
     }
   }
@@ -1117,7 +1182,253 @@ export class MetMirrorService {
   /** Stop scheduled refreshes, terminate any active worker, and close SQLite. */
   async close(): Promise<void> {
     await this.stopScheduledRefresh();
-    await this.resetMirror();
+    while (this.pendingReset) {
+      await this.pendingReset;
+    }
+    await this.closeActiveMirror();
+    this.openedFileId = undefined;
+    this.openedWalFileId = undefined;
+    this.blockedStaleWal = undefined;
+  }
+
+  private async runSyncWithCheckpoint(
+    mode: 'init' | 'refresh',
+    signal?: AbortSignal,
+    onProgress?: SyncProgress,
+  ): Promise<SyncResult> {
+    return await this.withCurrentMirror(async (mirror) => {
+      const result = await mirror.runSync({
+        mode,
+        ...(signal ? { signal } : {}),
+        ...(onProgress ? { onProgress } : {}),
+      });
+      if (!signal?.aborted) {
+        await this.checkpointWalTruncate(mirror);
+      }
+      return result;
+    }, true);
+  }
+
+  /**
+   * Best-effort `PRAGMA wal_checkpoint(TRUNCATE)` after a completed sync so
+   * `<mirrorPath>-wal` shrinks to 0 bytes whenever other connections are idle.
+   * Logs to the server-only logger if busy or on error and never fails the sync.
+   */
+  private async checkpointWalTruncate(mirror: Mirror): Promise<void> {
+    try {
+      const db = await mirror.raw();
+      const row = db
+        .prepare<{ busy: number; checkpointed: number; log: number }>(
+          'PRAGMA wal_checkpoint(TRUNCATE)',
+        )
+        .get();
+      if (row?.busy !== 0) {
+        this.log.warning?.('Met Open Access mirror WAL truncate checkpoint did not complete', {
+          mirrorPath: this.mirrorPath,
+          busy: row?.busy,
+          log: row?.log,
+          checkpointed: row?.checkpointed,
+        });
+      }
+    } catch (error) {
+      this.log.warning?.(
+        'Met Open Access mirror WAL truncate checkpoint failed',
+        this.serverErrorMeta(error, safeErrorCode(error)),
+      );
+    }
+  }
+
+  private hasIdleMirrorState(): boolean {
+    return (
+      this.activeMirrorOps === 0 &&
+      (this.blockedStaleWal !== undefined ||
+        this.mirror !== undefined ||
+        this.openedFileId !== undefined)
+    );
+  }
+
+  private serverErrorMeta(error: unknown, code: string | undefined): Record<string, unknown> {
+    return {
+      mirrorPath: this.mirrorPath,
+      ...(code ? { code } : {}),
+      error: formatErrorMessage(error),
+      ...(error instanceof Error && error.cause !== undefined
+        ? { cause: formatErrorMessage(error.cause) }
+        : {}),
+    };
+  }
+
+  private async checkAndWarnStaleWal(
+    currentStat: Stats | undefined,
+    ctx: Pick<Context, 'log'>,
+  ): Promise<boolean> {
+    const walCheck = await this.checkStaleWalBeforeOpen(currentStat);
+    if (!walCheck.blocked) return false;
+    this.logStaleWalWarnings(walCheck, ctx);
+    return true;
+  }
+
+  private walPath(): string {
+    return `${this.mirrorPath}-wal`;
+  }
+
+  private tryStatRegularFile(path: string): Stats | undefined {
+    try {
+      const st = statSync(path);
+      return st.isFile() ? st : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Stat `<mirrorPath>-wal`, returning `undefined` on `ENOENT` or non-regular
+   * files, and rethrowing non-`ENOENT` errors (e.g. `EACCES`, `ENOTDIR`) so the
+   * caller fails closed rather than opening a replacement under an unknown WAL.
+   */
+  private statWalOrThrow(): Stats | undefined {
+    try {
+      const st = statSync(this.walPath());
+      return st.isFile() ? st : undefined;
+    } catch (error) {
+      if (errnoCode(error) === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
+  /**
+   * Serialize closing an idle handle and updating stale-WAL state so concurrent
+   * callers arriving during `await active.close()` wait for the settled state
+   * before deciding whether `mirrorPath` may be opened.
+   */
+  private async runSerializedReset(task: () => Promise<void>): Promise<void> {
+    let run: Promise<void> | undefined;
+    run = (async () => {
+      try {
+        await task();
+      } finally {
+        if (this.pendingReset === run) {
+          this.pendingReset = undefined;
+        }
+      }
+    })();
+    this.pendingReset = run;
+    await run;
+  }
+
+  private async checkStaleWalBeforeOpen(
+    currentStat: Stats | undefined,
+  ): Promise<StaleWalCheckResult> {
+    if (this.blockedStaleWal) {
+      let walStat: Stats | undefined;
+      try {
+        walStat = this.statWalOrThrow();
+      } catch (walError) {
+        return { blocked: true, reason: 'wal_stat_error', walError };
+      }
+      if (
+        walStat !== undefined &&
+        walStat.size > 0 &&
+        (this.blockedStaleWal.kind === 'any' || sameFileId(walStat, this.blockedStaleWal))
+      ) {
+        return { blocked: true, reason: 'stale_wal', walSize: walStat.size };
+      }
+      this.blockedStaleWal = undefined;
+    }
+
+    if (this.openedFileId) {
+      const changed = !currentStat?.isFile() || !sameFileId(currentStat, this.openedFileId);
+      if (changed) {
+        const priorWal = this.openedWalFileId;
+        let result: StaleWalCheckResult = { blocked: false };
+        await this.runSerializedReset(async () => {
+          this.openedFileId = undefined;
+          this.openedWalFileId = undefined;
+          await this.closeActiveMirror();
+          let walStat: Stats | undefined;
+          try {
+            walStat = this.statWalOrThrow();
+          } catch (walError) {
+            this.blockedStaleWal = priorWal
+              ? { kind: 'inode', dev: priorWal.dev, ino: priorWal.ino }
+              : { kind: 'any' };
+            result = { blocked: true, reason: 'wal_stat_error', walError };
+            return;
+          }
+          if (
+            walStat !== undefined &&
+            walStat.size > 0 &&
+            (!priorWal || sameFileId(walStat, priorWal))
+          ) {
+            this.blockedStaleWal = { kind: 'inode', dev: walStat.dev, ino: walStat.ino };
+            result = { blocked: true, reason: 'stale_wal', walSize: walStat.size };
+          }
+        });
+        return result;
+      }
+    } else if (this.mirror) {
+      await this.closeIdleMirror(false);
+    }
+
+    return { blocked: false };
+  }
+
+  private logStaleWalServerWarning(
+    walCheck: Extract<StaleWalCheckResult, { blocked: true }>,
+  ): void {
+    if (walCheck.reason === 'wal_stat_error') {
+      this.log.warning?.(
+        'Local Met Open Access mirror WAL sidecar could not be inspected; refusing to open mirror',
+        {
+          ...this.serverErrorMeta(walCheck.walError, errnoCode(walCheck.walError)),
+          walPath: this.walPath(),
+        },
+      );
+      return;
+    }
+    this.log.warning?.(
+      'Local Met Open Access mirror unavailable due to leftover non-empty WAL sidecar',
+      {
+        mirrorPath: this.mirrorPath,
+        walPath: this.walPath(),
+        walSize: walCheck.walSize,
+      },
+    );
+  }
+
+  private logStaleWalWarnings(
+    walCheck: Extract<StaleWalCheckResult, { blocked: true }>,
+    ctx: Pick<Context, 'log'>,
+  ): void {
+    this.logStaleWalServerWarning(walCheck);
+    if (walCheck.reason === 'wal_stat_error') {
+      const safeCode = safeErrorCode(walCheck.walError);
+      ctx.log.warning(
+        'Local Met Open Access mirror WAL sidecar could not be inspected; returning bare object IDs',
+        safeCode ? { code: safeCode } : undefined,
+      );
+      return;
+    }
+    ctx.log.warning(
+      'Local Met Open Access mirror unavailable due to leftover WAL sidecar; returning bare object IDs',
+    );
+  }
+
+  private buildStaleWalError(walCheck: Extract<StaleWalCheckResult, { blocked: true }>): Error {
+    const fileName = basename(this.mirrorPath ?? 'mirror');
+    if (walCheck.reason === 'wal_stat_error') {
+      const code = safeErrorCode(walCheck.walError);
+      const codeNote = code ? ` (${code})` : '';
+      return databaseError(
+        `Refusing to open mirror "${fileName}" because its WAL sidecar could not be inspected${codeNote}.`,
+        { reason: 'stale_mirror_wal', ...(code ? { code } : {}) },
+        { cause: walCheck.walError },
+      );
+    }
+    return databaseError(
+      `Refusing to open mirror "${fileName}" while a leftover non-empty WAL sidecar from a replaced or removed file exists; remove or checkpoint the "-wal" and "-shm" files before retrying.`,
+      { reason: 'stale_mirror_wal' },
+    );
   }
 
   private resolveRefreshWorkerPath(): string {
@@ -1142,7 +1453,7 @@ export class MetMirrorService {
     operation: (mirror: Mirror) => Promise<T>,
     recordOnError = false,
   ): Promise<T> {
-    const mirror = await this.ensureCurrentMirror();
+    const { mirror, preFileId, pinnedOnEntry } = await this.ensureCurrentMirror();
     let succeeded = false;
     try {
       const result = await operation(mirror);
@@ -1150,7 +1461,9 @@ export class MetMirrorService {
       return result;
     } finally {
       if (succeeded || recordOnError) {
-        this.recordOpenedFileId();
+        this.recordOpenedFileIds(preFileId);
+      } else if (pinnedOnEntry && this.activeMirrorOps === 1) {
+        this.openedFileId = undefined;
       }
       this.activeMirrorOps -= 1;
     }
@@ -1159,33 +1472,56 @@ export class MetMirrorService {
   /**
    * Ensure any already-open idle handle still points at the current inode at
    * `this.mirrorPath`, closing and resetting it when the file was replaced,
-   * unlinked, or changed to a non-file. Leaves unopened mirrors untouched so
-   * first-open creation semantics stay intact, and claims an active-op slot
-   * synchronously before returning so concurrent calls share the handle.
+   * unlinked, or changed to a non-file, and refusing to open when a stale
+   * non-empty `-wal` sidecar from the prior file remains. Leaves unopened
+   * mirrors untouched so first-open creation semantics stay intact, and claims
+   * an active-op slot synchronously before returning so concurrent calls share
+   * the handle.
    */
-  private async ensureCurrentMirror(): Promise<Mirror> {
+  private async ensureCurrentMirror(): Promise<{
+    mirror: Mirror;
+    pinnedOnEntry: boolean;
+    preFileId: FileId | undefined;
+  }> {
     if (this.mirrorPath === undefined) {
       throw new Error('MET_MIRROR_PATH is not configured.');
     }
-    if (this.mirror && this.activeMirrorOps === 0) {
+    while (this.pendingReset) {
+      await this.pendingReset;
+    }
+    if (this.hasIdleMirrorState()) {
       let current: Stats | undefined;
+      let statError: unknown;
       try {
         current = statSync(this.mirrorPath);
-      } catch {
-        current = undefined;
+      } catch (error) {
+        if (errnoCode(error) !== 'ENOENT') {
+          statError = error;
+        }
       }
-      if (
-        !current?.isFile() ||
-        !this.openedFileId ||
-        this.openedFileId.dev !== current.dev ||
-        this.openedFileId.ino !== current.ino
-      ) {
-        await this.resetMirror();
+      if (statError === undefined || this.blockedStaleWal !== undefined) {
+        const walCheck = await this.checkStaleWalBeforeOpen(
+          statError === undefined ? current : undefined,
+        );
+        if (walCheck.blocked) {
+          this.logStaleWalServerWarning(walCheck);
+          throw this.buildStaleWalError(walCheck);
+        }
+      }
+      if (statError !== undefined && this.mirror) {
+        await this.closeIdleMirror(false);
       }
     }
     const mirror = this.requireMirror();
+    const preStat = this.tryStatRegularFile(this.mirrorPath);
+    const preFileId = preStat ? { dev: preStat.dev, ino: preStat.ino } : undefined;
+    const pinnedOnEntry =
+      this.activeMirrorOps === 0 && !this.openedFileId && preFileId !== undefined;
+    if (pinnedOnEntry) {
+      this.openedFileId = preFileId;
+    }
     this.activeMirrorOps += 1;
-    return mirror;
+    return { mirror, preFileId, pinnedOnEntry };
   }
 
   private requireMirror(): Mirror {
@@ -1267,22 +1603,38 @@ export class MetMirrorService {
     return this.mirror;
   }
 
-  private recordOpenedFileId(): void {
+  private recordOpenedFileIds(preFileId?: FileId): void {
     if (this.mirrorPath === undefined || this.mirror === undefined) return;
-    try {
-      const stat = statSync(this.mirrorPath);
-      if (stat.isFile()) {
-        this.openedFileId = { dev: stat.dev, ino: stat.ino };
-      }
-    } catch {
-      this.openedFileId = undefined;
+    const current = this.tryStatRegularFile(this.mirrorPath);
+    const targetId = this.openedFileId ?? preFileId;
+    if (current && (!targetId || sameFileId(current, targetId))) {
+      this.openedFileId = targetId ?? { dev: current.dev, ino: current.ino };
+      const wal = this.tryStatRegularFile(this.walPath());
+      this.openedWalFileId = wal ? { dev: wal.dev, ino: wal.ino } : undefined;
+      return;
+    }
+    if (!this.openedFileId && preFileId) {
+      /**
+       * File was replaced or removed mid-operation: pin the inode our handle actually opened
+       * so the next idle call detects the change instead of adopting the replacement.
+       */
+      this.openedFileId = preFileId;
     }
   }
 
-  private async resetMirror(): Promise<void> {
+  private async closeIdleMirror(forgetOpenedIds: boolean): Promise<void> {
+    await this.runSerializedReset(async () => {
+      if (forgetOpenedIds) {
+        this.openedFileId = undefined;
+        this.openedWalFileId = undefined;
+      }
+      await this.closeActiveMirror();
+    });
+  }
+
+  private async closeActiveMirror(): Promise<void> {
     const active = this.mirror;
     this.mirror = undefined;
-    this.openedFileId = undefined;
     if (!active) return;
     try {
       await active.close();

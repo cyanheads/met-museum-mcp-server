@@ -15,16 +15,20 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdtempSync,
+  readFileSync,
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { defineMirror, sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { schedulerService } from '@cyanheads/mcp-ts-core/utils';
@@ -170,6 +174,58 @@ function createTempDir(): string {
 function trackService(service: MetMirrorService): MetMirrorService {
   openServices.push(service);
   return service;
+}
+
+function createServerLogger() {
+  return {
+    debug: vi.fn(),
+    info: vi.fn(),
+    notice: vi.fn(),
+    warning: vi.fn(),
+    error: vi.fn(),
+  };
+}
+
+function createWarnContext() {
+  const mockCtx = createMockContext();
+  const warning = vi.fn();
+  return {
+    ctx: { log: { ...mockCtx.log, warning }, signal: mockCtx.signal },
+    warning,
+  };
+}
+
+function sha256File(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+async function seedMirror(
+  targetPath: string,
+  commitIsoUtc: string,
+  csvBytes: Uint8Array,
+): Promise<void> {
+  const stub = createUpstreamStub({ commitIsoUtc, csvBytes });
+  const svc = trackService(
+    new MetMirrorService({
+      mirrorPath: targetPath,
+      urls: TEST_URLS,
+      fetchImpl: stub.fetchImpl,
+    }),
+  );
+  await svc.init();
+  await svc.close();
+}
+
+/** Leave uncheckpointed non-empty WAL frames on `mirrorPath` while another handle keeps it open. */
+async function writeUncheckpointedWal(
+  mirrorPath: string,
+  title = 'Stale WAL Frame',
+): Promise<void> {
+  const writer = trackService(new MetMirrorService({ mirrorPath }));
+  const db = await writer.raw();
+  db.prepare('UPDATE met_objects SET title = ? WHERE object_id = 1').run(title);
+  await writer.close();
+  expect(statSync(`${mirrorPath}-wal`).size).toBeGreaterThan(0);
 }
 
 afterEach(async () => {
@@ -1843,4 +1899,682 @@ describe('MetMirrorService against real SQLite', () => {
     expect(lookup?.rows[0]?.objectID).toBe(1);
     expect(warnSpy).not.toHaveBeenCalled();
   }, 15_000);
+
+  it('routes full mirror path and OS/store errors only to the server logger while keeping ctx.log.warning path-free (#84)', async () => {
+    const dir = createTempDir();
+    const { ctx, warning: clientWarnSpy } = createWarnContext();
+    const SAFE_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+    const assertSanitizedClientWarning = (
+      call: unknown[],
+      forbiddenSubstrings: readonly string[],
+      expectedCode?: string,
+    ) => {
+      const [message, data] = call as [string, Record<string, unknown> | undefined];
+      expect(typeof message).toBe('string');
+      expect(message.length).toBeGreaterThan(0);
+      const serialized = JSON.stringify(call);
+      for (const forbidden of forbiddenSubstrings) {
+        expect(serialized).not.toContain(forbidden);
+      }
+      if (data !== undefined) {
+        expect(data).not.toHaveProperty('error');
+        expect(data).not.toHaveProperty('cause');
+        expect(data).not.toHaveProperty('mirrorPath');
+        expect(data).not.toHaveProperty('walPath');
+        if (data.code !== undefined) {
+          expect(typeof data.code).toBe('string');
+          expect(data.code).toMatch(SAFE_CODE_RE);
+        }
+      }
+      if (expectedCode !== undefined) {
+        expect(data).toEqual({ code: expectedCode });
+      }
+    };
+
+    // 1. Clean ENOENT stays completely silent on both loggers.
+    const missingLog = createServerLogger();
+    const missingSvc = trackService(
+      new MetMirrorService({ mirrorPath: join(dir, 'absent-84.sqlite'), logger: missingLog }),
+    );
+    expect(await missingSvc.lookupRows([1], ctx)).toBeUndefined();
+    expect(clientWarnSpy).not.toHaveBeenCalled();
+    expect(missingLog.warning).not.toHaveBeenCalled();
+
+    // 2. ENOTDIR: mirrorPath nested under a regular file.
+    const regularFile = join(dir, 'not-a-dir-84');
+    writeFileSync(regularFile, 'plain file', 'utf8');
+    const enotdirPath = join(regularFile, 'secret-enotdir.sqlite');
+    const enotdirLog = createServerLogger();
+    const enotdirSvc = trackService(
+      new MetMirrorService({ mirrorPath: enotdirPath, logger: enotdirLog }),
+    );
+    expect(await enotdirSvc.lookupRows([1], ctx)).toBeUndefined();
+    expect(clientWarnSpy).toHaveBeenCalledTimes(1);
+    assertSanitizedClientWarning(
+      clientWarnSpy.mock.calls[0]!,
+      [dir, enotdirPath, basename(enotdirPath), 'not a directory'],
+      'ENOTDIR',
+    );
+    expect(enotdirLog.warning).toHaveBeenCalledTimes(1);
+    expect(enotdirLog.warning.mock.calls[0]?.[1]).toMatchObject({
+      mirrorPath: enotdirPath,
+      code: 'ENOTDIR',
+    });
+    expect(String(enotdirLog.warning.mock.calls[0]?.[1]?.error ?? '')).toMatch(
+      /ENOTDIR|not a directory/i,
+    );
+
+    // 3. Corrupt store file: openSqliteHandle wraps cause; client omits basename and error.
+    clientWarnSpy.mockClear();
+    const corruptPath = join(dir, 'secret-corrupt-store.sqlite');
+    writeFileSync(corruptPath, 'definitely not a sqlite database header');
+    const corruptLog = createServerLogger();
+    const corruptSvc = trackService(
+      new MetMirrorService({ mirrorPath: corruptPath, logger: corruptLog }),
+    );
+    expect(await corruptSvc.lookupRows([1], ctx)).toBeUndefined();
+    expect(clientWarnSpy).toHaveBeenCalledTimes(1);
+    assertSanitizedClientWarning(clientWarnSpy.mock.calls[0]!, [
+      dir,
+      corruptPath,
+      basename(corruptPath),
+      'Failed to open mirror store',
+      'file is not a database',
+    ]);
+    expect(corruptLog.warning).toHaveBeenCalledTimes(1);
+    expect(corruptLog.warning.mock.calls[0]?.[1]).toMatchObject({
+      mirrorPath: corruptPath,
+    });
+    expect(String(corruptLog.warning.mock.calls[0]?.[1]?.error ?? '')).toContain(
+      basename(corruptPath),
+    );
+    expect(String(corruptLog.warning.mock.calls[0]?.[1]?.cause ?? '').length).toBeGreaterThan(0);
+
+    // 4. Post-open SQLite error (dropped met_objects table): raw SQLite error stays server-only.
+    clientWarnSpy.mockClear();
+    const postOpenPath = join(dir, 'secret-post-open.sqlite');
+    const stub = createUpstreamStub({
+      commitIsoUtc: '2026-12-21T13:06:00Z',
+      csvBytes: REPRO_SAMPLE_BYTES,
+    });
+    const postOpenLog = createServerLogger();
+    const postOpenSvc = trackService(
+      new MetMirrorService({
+        mirrorPath: postOpenPath,
+        urls: TEST_URLS,
+        fetchImpl: stub.fetchImpl,
+        logger: postOpenLog,
+      }),
+    );
+    await postOpenSvc.init();
+    expect((await postOpenSvc.lookupRows([1], ctx))?.rows).toHaveLength(1);
+    const db = await postOpenSvc.raw();
+    db.exec('DROP TABLE met_objects');
+    expect(await postOpenSvc.lookupRows([1], ctx)).toBeUndefined();
+    expect(clientWarnSpy).toHaveBeenCalledTimes(1);
+    assertSanitizedClientWarning(clientWarnSpy.mock.calls[0]!, [
+      dir,
+      postOpenPath,
+      basename(postOpenPath),
+      'no such table',
+      'met_objects',
+    ]);
+    expect(postOpenLog.warning).toHaveBeenCalledTimes(1);
+    expect(postOpenLog.warning.mock.calls[0]?.[1]).toMatchObject({
+      mirrorPath: postOpenPath,
+    });
+    expect(String(postOpenLog.warning.mock.calls[0]?.[1]?.error ?? '')).toMatch(/no such table/i);
+
+    // 5. EACCES (new service AND transient EACCES on already-open mirror recovering cleanly).
+    if (process.getuid?.() !== 0) {
+      const lockedDir = mkdtempSync(join(dir, 'locked-84-'));
+      const lockedPath = join(lockedDir, 'secret-locked.sqlite');
+      const eaccesStub = createUpstreamStub({
+        commitIsoUtc: '2026-12-21T13:06:00Z',
+        csvBytes: REPRO_SAMPLE_BYTES,
+      });
+      const eaccesLog = createServerLogger();
+      const eaccesSvc = trackService(
+        new MetMirrorService({
+          mirrorPath: lockedPath,
+          urls: TEST_URLS,
+          fetchImpl: eaccesStub.fetchImpl,
+          logger: eaccesLog,
+        }),
+      );
+      await eaccesSvc.init();
+      /**
+       * Keep an uncheckpointed write in -wal on the same inode to prove transient EACCES
+       * recovery does not falsely trigger stale-WAL refusal on the same file.
+       */
+      await writeUncheckpointedWal(lockedPath, 'Transient EACCES Row');
+
+      chmodSync(lockedDir, 0o000);
+      try {
+        clientWarnSpy.mockClear();
+        eaccesLog.warning.mockClear();
+        expect(await eaccesSvc.lookupRows([1], ctx)).toBeUndefined();
+        expect(clientWarnSpy).toHaveBeenCalledTimes(1);
+        assertSanitizedClientWarning(
+          clientWarnSpy.mock.calls[0]!,
+          [dir, lockedDir, lockedPath, basename(lockedPath), 'permission denied'],
+          'EACCES',
+        );
+        expect(eaccesLog.warning).toHaveBeenCalledTimes(1);
+        expect(eaccesLog.warning.mock.calls[0]?.[1]).toMatchObject({
+          mirrorPath: lockedPath,
+          code: 'EACCES',
+        });
+        expect(String(eaccesLog.warning.mock.calls[0]?.[1]?.error ?? '')).toMatch(
+          /EACCES|permission denied/i,
+        );
+      } finally {
+        chmodSync(lockedDir, 0o755);
+      }
+
+      // After permissions are restored on the SAME inode, lookupRows recovers without false block.
+      clientWarnSpy.mockClear();
+      const recovered = await eaccesSvc.lookupRows([1], ctx);
+      expect(recovered?.rows[0]?.title).toBe('Transient EACCES Row');
+      expect(clientWarnSpy).not.toHaveBeenCalled();
+    }
+  }, 15_000);
+
+  it('truncates -wal after init() and refresh() so idle rename() serves replacement cleanly, and logs without failing when checkpoint is busy (#83)', async () => {
+    const dir = createTempDir();
+    const mirrorPath = join(dir, 'checkpoint-live.sqlite');
+    const replacementPath = join(dir, 'checkpoint-rep.sqlite');
+    const walPath = `${mirrorPath}-wal`;
+
+    const snap1Bytes = REPRO_SAMPLE_BYTES; // 11 rows
+    const snap2Bytes = encodeCsvLines([
+      REPRO_SAMPLE_LINES[0],
+      ...REPRO_SAMPLE_LINES.slice(1).map((line) =>
+        line.replace('One-dollar Liberty Head Coin', 'Refreshed Coin 2026-12-25'),
+      ),
+    ]);
+    const snapRepBytes = encodeCsvLines(REPRO_SAMPLE_LINES.slice(0, 2)); // 1 row
+
+    const stub1 = createUpstreamStub({
+      commitIsoUtc: '2026-12-20T13:00:00Z',
+      csvBytes: snap1Bytes,
+    });
+    const seeder = trackService(
+      new MetMirrorService({ mirrorPath, urls: TEST_URLS, fetchImpl: stub1.fetchImpl }),
+    );
+    await seeder.init();
+    expect(existsSync(walPath) ? statSync(walPath).size : 0).toBe(0);
+    await seeder.close();
+
+    // Seed replacement file (1 row, 2026-12-28).
+    await seedMirror(replacementPath, '2026-12-28T13:00:00Z', snapRepBytes);
+
+    // Reader P1 holds mirrorPath open idle.
+    const { ctx, warning: warnSpy } = createWarnContext();
+    const p1 = trackService(new MetMirrorService({ mirrorPath }));
+    expect((await p1.lookupRows([1], ctx))?.rowsAsOf).toBe('2026-12-20');
+
+    // Writer P2 runs refresh() with new snapshot while P1 is idle -> TRUNCATE empties -wal to 0 B.
+    const stub2 = createUpstreamStub({
+      commitIsoUtc: '2026-12-25T13:00:00Z',
+      csvBytes: snap2Bytes,
+    });
+    const p2 = trackService(
+      new MetMirrorService({ mirrorPath, urls: TEST_URLS, fetchImpl: stub2.fetchImpl }),
+    );
+    await p2.refresh();
+    expect(existsSync(walPath) ? statSync(walPath).size : 0).toBe(0);
+
+    // No-op refresh() (same LFS oid, 0 pages) also truncates its sync-state WAL frames to 0 B.
+    const noopRes = await p2.refresh();
+    expect(noopRes.pagesFetched).toBe(0);
+    expect(existsSync(walPath) ? statSync(walPath).size : 0).toBe(0);
+    await p2.close();
+
+    // Replace mirrorPath WITHOUT removing -wal/-shm -> P1 serves replacement cleanly!
+    renameSync(replacementPath, mirrorPath);
+    const afterSwap = await p1.lookupRows([1, 2020], ctx);
+    expect(afterSwap?.rowsAsOf).toBe('2026-12-28');
+    expect(afterSwap?.rows.map((r) => r.objectID)).toEqual([1]);
+    expect((await p1.status()).total).toBe(1);
+    expect((await p1.integrityCheck()).ok).toBe(true);
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    // When another connection holds an active read transaction, TRUNCATE reports busy !== 0,
+    // logs via server-only logger, and NEVER fails the completed refresh().
+    const busyPath = join(dir, 'checkpoint-busy.sqlite');
+    const busyStub = createUpstreamStub({
+      commitIsoUtc: '2026-12-20T13:00:00Z',
+      csvBytes: snap1Bytes,
+    });
+    const busyLog = createServerLogger();
+    const busyWriter = trackService(
+      new MetMirrorService({
+        mirrorPath: busyPath,
+        urls: TEST_URLS,
+        fetchImpl: busyStub.fetchImpl,
+        logger: busyLog,
+      }),
+    );
+    await busyWriter.init();
+
+    // Lower busy_timeout on writer handle so the busy checkpoint finishes in ~50ms rather than 5s.
+    const writerDb = await busyWriter.raw();
+    writerDb.exec('PRAGMA busy_timeout = 50');
+
+    // Hold an open read transaction on a second handle to pin WAL frames during refresh().
+    const pinnedReader = trackService(new MetMirrorService({ mirrorPath: busyPath }));
+    const readerDb = await pinnedReader.raw();
+    readerDb.exec('BEGIN DEFERRED');
+    readerDb.prepare('SELECT COUNT(*) AS n FROM met_objects').get();
+    try {
+      busyStub.state.commitIsoUtc = '2026-12-25T13:00:00Z';
+      busyStub.state.csvBytes = snap2Bytes;
+      busyLog.warning.mockClear();
+      const busyRes = await busyWriter.refresh();
+      expect(busyRes.recordsApplied).toBe(11);
+      expect(statSync(`${busyPath}-wal`).size).toBeGreaterThan(0);
+      expect(busyLog.warning).toHaveBeenCalled();
+      expect(
+        busyLog.warning.mock.calls.some(
+          ([, meta]) =>
+            typeof meta === 'object' &&
+            meta !== null &&
+            (meta as Record<string, unknown>).busy === 1,
+        ),
+      ).toBe(true);
+      // Aborted refresh() skips checkpointing and preserves the caller abort without checkpoint warnings.
+      const aborted = new AbortController();
+      aborted.abort(new Error('abort before checkpoint'));
+      busyLog.warning.mockClear();
+      await expect(busyWriter.refresh(aborted.signal)).rejects.toThrow(/abort before checkpoint/);
+      expect(busyLog.warning).not.toHaveBeenCalled();
+    } finally {
+      readerDb.exec('ROLLBACK');
+    }
+  }, 20_000);
+
+  it('refuses to reopen a replaced mirror while the prior -wal inode holds data across all 6 methods, keeps replacement bytes identical, and recovers on remove, truncate, or new -wal inode (#83)', async () => {
+    const dir = createTempDir();
+    const snap1Bytes = REPRO_SAMPLE_BYTES; // 11 rows
+    const snapRepBytes = encodeCsvLines(REPRO_SAMPLE_LINES.slice(0, 2)); // 1 row
+
+    const recoveryModes = ['remove', 'truncate', 'replace-wal-inode'] as const;
+    for (const mode of recoveryModes) {
+      const mirrorPath = join(dir, `stale-${mode}.sqlite`);
+      const replacementPath = join(dir, `stale-${mode}-rep.sqlite`);
+      const walPath = `${mirrorPath}-wal`;
+      const shmPath = `${mirrorPath}-shm`;
+
+      await seedMirror(mirrorPath, '2026-12-20T13:00:00Z', snap1Bytes);
+      await seedMirror(replacementPath, '2026-12-28T13:00:00Z', snapRepBytes);
+      const repHashBefore = sha256File(replacementPath);
+
+      const serverLog = createServerLogger();
+      const { ctx, warning: clientWarnSpy } = createWarnContext();
+      const stub = createUpstreamStub({
+        commitIsoUtc: '2026-12-28T13:00:00Z',
+        csvBytes: snapRepBytes,
+      });
+      const p1 = trackService(
+        new MetMirrorService({
+          mirrorPath,
+          urls: TEST_URLS,
+          fetchImpl: stub.fetchImpl,
+          logger: serverLog,
+        }),
+      );
+      expect((await p1.lookupRows([1], ctx))?.rowsAsOf).toBe('2026-12-20');
+      const priorWalIno = statSync(walPath).ino;
+
+      await writeUncheckpointedWal(mirrorPath);
+      expect(statSync(walPath).ino).toBe(priorWalIno);
+
+      renameSync(replacementPath, mirrorPath);
+
+      // 1. lookupRows() returns undefined and logs sanitized client warning + full server warning.
+      expect(await p1.lookupRows([1, 2020], ctx)).toBeUndefined();
+      expect(clientWarnSpy).toHaveBeenCalledTimes(1);
+      const serializedClientWarn = JSON.stringify(clientWarnSpy.mock.calls[0]);
+      expect(serializedClientWarn).not.toContain(dir);
+      expect(serializedClientWarn).not.toContain(basename(mirrorPath));
+      expect(serverLog.warning).toHaveBeenCalled();
+
+      // 2. All 5 other methods throw basename-only error (never directory path) without opening replacement.
+      const throwers: readonly (() => Promise<unknown>)[] = [
+        () => p1.status(),
+        () => p1.integrityCheck(),
+        () => p1.raw(),
+        () => p1.init(),
+        () => p1.refresh(),
+      ];
+      for (const invoke of throwers) {
+        let caught: unknown;
+        try {
+          await invoke();
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        const msg = (caught as Error).message;
+        expect(msg).toContain(basename(mirrorPath));
+        expect(msg).not.toContain(dir);
+      }
+
+      // 3. Concurrent calls while blocked all refuse cleanly.
+      const [cLookup, cStatus] = await Promise.allSettled([p1.lookupRows([1], ctx), p1.status()]);
+      expect(cLookup).toEqual({ status: 'fulfilled', value: undefined });
+      expect(cStatus.status).toBe('rejected');
+
+      // 4. Replacement file stayed 100% byte-identical (zero corruption).
+      expect(sha256File(mirrorPath)).toBe(repHashBefore);
+
+      // 5. Recover via each of the three supported paths.
+      if (mode === 'remove') {
+        rmSync(walPath, { force: true });
+        rmSync(shmPath, { force: true });
+      } else if (mode === 'truncate') {
+        truncateSync(walPath, 0);
+        expect(statSync(walPath).ino).toBe(priorWalIno);
+        expect(statSync(walPath).size).toBe(0);
+      } else {
+        // New -wal inode (simulating a replacement that brings its own -wal or another process recreating it).
+        const freshWal = join(dir, `fresh-${mode}.wal`);
+        writeFileSync(freshWal, Buffer.alloc(0));
+        rmSync(shmPath, { force: true });
+        renameSync(freshWal, walPath);
+        expect(statSync(walPath).ino).not.toBe(priorWalIno);
+      }
+
+      clientWarnSpy.mockClear();
+      const recovered = await p1.lookupRows([1, 2020], ctx);
+      expect(recovered?.rowsAsOf).toBe('2026-12-28');
+      expect(recovered?.rows.map((r) => r.objectID)).toEqual([1]);
+      expect((await p1.status()).total).toBe(1);
+      expect((await p1.integrityCheck()).ok).toBe(true);
+      expect(clientWarnSpy).not.toHaveBeenCalled();
+    }
+  }, 20_000);
+
+  it('guards unlink with leftover -wal and non-ENOENT wal stat errors, while allowing concurrent same-inode WAL and new-wal-inode replacements (#83)', async () => {
+    const dir = createTempDir();
+    const snap1Bytes = REPRO_SAMPLE_BYTES; // 11 rows
+    const snapRepBytes = encodeCsvLines(REPRO_SAMPLE_LINES.slice(0, 2)); // 1 row
+
+    // 1. Unlink mirrorPath while prior -wal holds data: refuse init()/lookupRows() and never create DB under stale -wal.
+    {
+      const p = join(dir, 'unlink-stale.sqlite');
+      await seedMirror(p, '2026-12-20T13:00:00Z', snap1Bytes);
+      const { ctx, warning: clientWarnSpy } = createWarnContext();
+      const stub = createUpstreamStub({
+        commitIsoUtc: '2026-12-28T13:00:00Z',
+        csvBytes: snapRepBytes,
+      });
+      const p1 = trackService(
+        new MetMirrorService({ mirrorPath: p, urls: TEST_URLS, fetchImpl: stub.fetchImpl }),
+      );
+      expect((await p1.lookupRows([1], ctx))?.rowsAsOf).toBe('2026-12-20');
+      await writeUncheckpointedWal(p, 'Unlinked Stale Frame');
+
+      rmSync(p, { force: true }); // unlink main file only, leaving non-empty -wal!
+      expect(await p1.lookupRows([1], ctx)).toBeUndefined();
+      expect(clientWarnSpy).toHaveBeenCalledTimes(1);
+      expect(existsSync(p)).toBe(false);
+
+      await expect(p1.init()).rejects.toThrow(new RegExp(basename(p)));
+      expect(existsSync(p)).toBe(false);
+
+      // Remove stale -wal/-shm -> init() recovers cleanly.
+      rmSync(`${p}-wal`, { force: true });
+      rmSync(`${p}-shm`, { force: true });
+      const res = await p1.init();
+      expect(res.total).toBe(1);
+      expect((await p1.integrityCheck()).ok).toBe(true);
+    }
+
+    // 2. Non-ENOENT statSync(walPath) error (ENOTDIR via symlink into regular file) fails closed.
+    {
+      const p = join(dir, 'wal-enotdir.sqlite');
+      const rep = join(dir, 'wal-enotdir-rep.sqlite');
+      const regularFile = join(dir, 'wal-blocker-file');
+      writeFileSync(regularFile, 'not a dir', 'utf8');
+      await seedMirror(p, '2026-12-20T13:00:00Z', snap1Bytes);
+      await seedMirror(rep, '2026-12-28T13:00:00Z', snapRepBytes);
+      const repHash = sha256File(rep);
+
+      const { ctx, warning: clientWarnSpy } = createWarnContext();
+      const serverLog = createServerLogger();
+      const p1 = trackService(new MetMirrorService({ mirrorPath: p, logger: serverLog }));
+      expect((await p1.lookupRows([1], ctx))?.rowsAsOf).toBe('2026-12-20');
+
+      renameSync(rep, p);
+      rmSync(`${p}-wal`, { force: true });
+      symlinkSync(join(regularFile, 'child-wal'), `${p}-wal`);
+
+      expect(await p1.lookupRows([1], ctx)).toBeUndefined();
+      expect(clientWarnSpy).toHaveBeenCalledTimes(1);
+      expect(clientWarnSpy.mock.calls[0]?.[1]).toEqual({ code: 'ENOTDIR' });
+      expect(JSON.stringify(clientWarnSpy.mock.calls[0])).not.toContain(dir);
+      expect(JSON.stringify(clientWarnSpy.mock.calls[0])).not.toContain(basename(p));
+
+      let statusErr: unknown;
+      try {
+        await p1.status();
+      } catch (err) {
+        statusErr = err;
+      }
+      expect(statusErr).toBeInstanceOf(Error);
+      expect((statusErr as Error).message).toContain(basename(p));
+      expect((statusErr as Error).message).not.toContain(dir);
+      expect(sha256File(p)).toBe(repHash);
+
+      // Removing the bad symlink allows recovery.
+      rmSync(`${p}-wal`, { force: true });
+      expect((await p1.status()).total).toBe(1);
+      expect((await p1.integrityCheck()).ok).toBe(true);
+    }
+
+    // 2b. Transient EACCES while blockedStaleWal is already set keeps the stale-WAL block intact.
+    if (process.getuid?.() !== 0) {
+      const lockedDir = mkdtempSync(join(dir, 'wal-eacces-'));
+      const p = join(lockedDir, 'stale-eacces.sqlite');
+      const rep = join(dir, 'stale-eacces-rep.sqlite');
+      await seedMirror(p, '2026-12-20T13:00:00Z', snap1Bytes);
+      await seedMirror(rep, '2026-12-28T13:00:00Z', snapRepBytes);
+      const repHash = sha256File(rep);
+
+      const { ctx } = createWarnContext();
+      const p1 = trackService(new MetMirrorService({ mirrorPath: p }));
+      expect((await p1.lookupRows([1], ctx))?.rowsAsOf).toBe('2026-12-20');
+      await writeUncheckpointedWal(p, 'Stale Under EACCES');
+      renameSync(rep, p);
+      expect(await p1.lookupRows([1], ctx)).toBeUndefined();
+
+      chmodSync(lockedDir, 0o000);
+      try {
+        await expect(p1.status()).rejects.toThrow(new RegExp(basename(p)));
+      } finally {
+        chmodSync(lockedDir, 0o755);
+      }
+
+      // After chmod 755, the same stale non-empty -wal is still present so p1 must still refuse.
+      await expect(p1.status()).rejects.toThrow(new RegExp(basename(p)));
+      expect(sha256File(p)).toBe(repHash);
+
+      rmSync(`${p}-wal`, { force: true });
+      rmSync(`${p}-shm`, { force: true });
+      expect((await p1.status()).total).toBe(1);
+      expect((await p1.integrityCheck()).ok).toBe(true);
+    }
+
+    // 3. Normal concurrent WAL writes on the SAME inode (non-empty -wal) are NEVER rejected.
+    {
+      const p = join(dir, 'same-inode-wal.sqlite');
+      await seedMirror(p, '2026-12-20T13:00:00Z', snap1Bytes);
+      const { ctx, warning: warnSpy } = createWarnContext();
+      const p1 = trackService(new MetMirrorService({ mirrorPath: p }));
+      expect((await p1.lookupRows([1], ctx))?.rows[0]?.title).toBe('One-dollar Liberty Head Coin');
+
+      await writeUncheckpointedWal(p, 'Concurrent Same-Inode Update');
+      const after = await p1.lookupRows([1], ctx);
+      expect(after?.rows[0]?.title).toBe('Concurrent Same-Inode Update');
+      expect((await p1.status()).total).toBe(11);
+      expect((await p1.integrityCheck()).ok).toBe(true);
+      expect(warnSpy).not.toHaveBeenCalled();
+    }
+
+    // 4. Replacing mirrorPath WITH its own matching non-empty -wal (new main + new -wal inode) opens cleanly.
+    {
+      const src = join(dir, 'matched-src.sqlite');
+      const live = join(dir, 'matched-live.sqlite');
+      await seedMirror(src, '2026-12-25T13:00:00Z', snap1Bytes);
+      await seedMirror(live, '2026-12-20T13:00:00Z', snapRepBytes);
+
+      const { ctx, warning: warnSpy } = createWarnContext();
+
+      // Hold src open while writing an uncheckpointed update so src-wal is non-empty and matches src.
+      const srcHolder = trackService(new MetMirrorService({ mirrorPath: src }));
+      expect((await srcHolder.lookupRows([1], ctx))?.rowsAsOf).toBe('2026-12-25');
+      await writeUncheckpointedWal(src, 'Matched Replacement WAL Row');
+
+      const p1 = trackService(new MetMirrorService({ mirrorPath: live }));
+      expect((await p1.lookupRows([1], ctx))?.rowsAsOf).toBe('2026-12-20');
+
+      const tmpMain = join(dir, 'matched-tmp.sqlite');
+      const tmpWal = join(dir, 'matched-tmp.sqlite-wal');
+      copyFileSync(src, tmpMain);
+      copyFileSync(`${src}-wal`, tmpWal);
+      rmSync(`${live}-shm`, { force: true });
+      renameSync(tmpWal, `${live}-wal`);
+      renameSync(tmpMain, live);
+
+      const swapped = await p1.lookupRows([1], ctx);
+      expect(swapped?.rowsAsOf).toBe('2026-12-25');
+      expect(swapped?.rows[0]?.title).toBe('Matched Replacement WAL Row');
+      expect((await p1.integrityCheck()).ok).toBe(true);
+      expect(warnSpy).not.toHaveBeenCalled();
+    }
+
+    // 4b. Clean replacement (rm -wal/-shm && rename) followed by another connection creating
+    // a brand-new non-empty -wal for the replacement opens cleanly in p1 with zero false refusal.
+    {
+      const live = join(dir, 'clean-swap-new-wal.sqlite');
+      const rep = join(dir, 'clean-swap-new-wal-rep.sqlite');
+      await seedMirror(live, '2026-12-20T13:00:00Z', snap1Bytes);
+      await seedMirror(rep, '2026-12-28T13:00:00Z', snapRepBytes);
+
+      const { ctx, warning: warnSpy } = createWarnContext();
+      const p1 = trackService(new MetMirrorService({ mirrorPath: live }));
+      expect((await p1.lookupRows([1], ctx))?.rowsAsOf).toBe('2026-12-20');
+
+      rmSync(`${live}-wal`, { force: true });
+      rmSync(`${live}-shm`, { force: true });
+      renameSync(rep, live);
+
+      // Another connection opens the replacement and leaves a new non-empty -wal inode.
+      const p3 = trackService(new MetMirrorService({ mirrorPath: live }));
+      expect((await p3.lookupRows([1], ctx))?.rowsAsOf).toBe('2026-12-28');
+      await writeUncheckpointedWal(live, 'Post-Swap New WAL Row');
+
+      const got = await p1.lookupRows([1], ctx);
+      expect(got?.rowsAsOf).toBe('2026-12-28');
+      expect(got?.rows[0]?.title).toBe('Post-Swap New WAL Row');
+      expect((await p1.integrityCheck()).ok).toBe(true);
+      expect(warnSpy).not.toHaveBeenCalled();
+    }
+
+    // 5. Concurrent calls racing right after renameSync() with stale -wal all refuse without corrupting B.
+    {
+      const p = join(dir, 'race-stale.sqlite');
+      const rep = join(dir, 'race-stale-rep.sqlite');
+      await seedMirror(p, '2026-12-20T13:00:00Z', snap1Bytes);
+      await seedMirror(rep, '2026-12-28T13:00:00Z', snapRepBytes);
+      const repHash = sha256File(rep);
+
+      const mockCtx = createMockContext();
+      const p1 = trackService(new MetMirrorService({ mirrorPath: p }));
+      expect((await p1.lookupRows([1], mockCtx))?.rowsAsOf).toBe('2026-12-20');
+      await writeUncheckpointedWal(p, 'Racing Stale Frame');
+
+      renameSync(rep, p);
+
+      const [rLookup, rStatus, rIntegrity] = await Promise.allSettled([
+        p1.lookupRows([1], mockCtx),
+        p1.status(),
+        p1.integrityCheck(),
+      ]);
+      expect(rLookup).toEqual({ status: 'fulfilled', value: undefined });
+      expect(rStatus.status).toBe('rejected');
+      expect(rIntegrity.status).toBe('rejected');
+      expect(sha256File(p)).toBe(repHash);
+    }
+
+    // 6. Concurrent status()/lookupRows() during an in-flight refresh() across renameSync()
+    // must not overwrite openedFileId with the replacement inode while this.mirror still holds M1.
+    for (const withStaleWal of [false, true]) {
+      const p = join(dir, `inflight-rename-${withStaleWal ? 'stale' : 'clean'}.sqlite`);
+      const rep = join(dir, `inflight-rename-${withStaleWal ? 'stale' : 'clean'}-rep.sqlite`);
+      await seedMirror(p, '2026-12-20T13:00:00Z', snap1Bytes);
+      await seedMirror(rep, '2026-12-28T13:00:00Z', snapRepBytes);
+      const repHash = sha256File(rep);
+
+      let releaseFetch!: () => void;
+      let fetchStarted!: () => void;
+      const fetchStartedPromise = new Promise<void>((resolve) => {
+        fetchStarted = resolve;
+      });
+      const pausedFetch: typeof fetch = async (_input, init) => {
+        fetchStarted();
+        await new Promise<void>((resolve, reject) => {
+          releaseFetch = resolve;
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+        return new Response('cancelled', { status: 503 });
+      };
+
+      const { ctx } = createWarnContext();
+      const p1 = trackService(
+        new MetMirrorService({ mirrorPath: p, urls: TEST_URLS, fetchImpl: pausedFetch }),
+      );
+      expect((await p1.lookupRows([1], ctx))?.rowsAsOf).toBe('2026-12-20');
+
+      const ac = new AbortController();
+      const inflightRefresh = p1.refresh(ac.signal);
+      await fetchStartedPromise;
+
+      if (withStaleWal) {
+        await writeUncheckpointedWal(p, 'Inflight Stale Frame');
+      } else {
+        // Clean swap removes the prior WAL/SHM sidecars beside the replacement file.
+        rmSync(`${p}-wal`, { force: true });
+        rmSync(`${p}-shm`, { force: true });
+      }
+      renameSync(rep, p);
+
+      // Concurrent reads while activeMirrorOps > 0 must not adopt M2's inode (on macOS bun:sqlite,
+      // reading an unlinked vnode can reject with disk I/O error while Node reads the open M1 fd).
+      await Promise.allSettled([p1.status(), p1.lookupRows([1], ctx)]);
+
+      ac.abort(new Error('cancel inflight refresh'));
+      releaseFetch();
+      await expect(inflightRefresh).rejects.toThrow();
+
+      if (withStaleWal) {
+        expect(await p1.lookupRows([1], ctx)).toBeUndefined();
+        await expect(p1.status()).rejects.toThrow(new RegExp(basename(p)));
+        expect(sha256File(p)).toBe(repHash);
+        rmSync(`${p}-wal`, { force: true });
+        rmSync(`${p}-shm`, { force: true });
+      }
+
+      const afterStatus = await p1.status();
+      expect(afterStatus.rowsAsOf).toBe('2026-12-28');
+      expect(afterStatus.total).toBe(1);
+      expect((await p1.lookupRows([1], ctx))?.rowsAsOf).toBe('2026-12-28');
+      expect((await p1.integrityCheck()).ok).toBe(true);
+    }
+  }, 20_000);
 });

@@ -12,7 +12,7 @@ import {
   mirrorRowsOutputFields,
   missingMirrorRowsNotice,
 } from '@/mcp-server/tools/mirror-rows.js';
-import type { MetMirrorRow } from '@/services/met/met-mirror-service.js';
+import { type MetMirrorRow, MetMirrorRowSchema } from '@/services/met/met-mirror-service.js';
 import { readMarkdownText } from '../helpers/read-markdown-text.js';
 
 const markdown = new MarkdownIt('commonmark');
@@ -187,6 +187,21 @@ describe('mirrorRowsOutputFields', () => {
     expect(parsed.rowsAsOf).toBe('2026-12-21');
     expect(parsed.rows).toHaveLength(2);
     expect(parsed.rows?.[1]?.title).toBeNull();
+  });
+
+  it('discloses export-order contributor selection and met_get_object escalation on MetMirrorRowSchema (#85)', () => {
+    const displayNameDesc = MetMirrorRowSchema.shape.artistDisplayName.description ?? '';
+    expect(displayNameDesc).toMatch(/first non-excluded contributor/i);
+    expect(displayNameDesc).toMatch(/export order/i);
+    expect(displayNameDesc).toMatch(/multiple contributors/i);
+    expect(displayNameDesc).toContain('met_get_object');
+
+    const prefixDesc = MetMirrorRowSchema.shape.artistPrefix.description ?? '';
+    const suffixDesc = MetMirrorRowSchema.shape.artistSuffix.description ?? '';
+    const roleDesc = MetMirrorRowSchema.shape.artistRole.description ?? '';
+    expect(prefixDesc).toMatch(/selected contributor|export order/i);
+    expect(suffixDesc).toMatch(/artistDisplayName/);
+    expect(roleDesc).toMatch(/selected contributor|export order/i);
   });
 });
 

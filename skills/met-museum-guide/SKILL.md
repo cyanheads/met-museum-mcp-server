@@ -4,7 +4,7 @@ description: Gates for the met_* tools, the Metropolitan Museum of Art collectio
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -16,13 +16,13 @@ Object records and the CC0 images of public-domain works from The Metropolitan M
 ### Fetch only the records the answer needs
 
 - A search or list total, with its object IDs, answers how many and which. Fetch records only when the answer turns on a per-record field (CC0 status, attribution, exact dates), and say whether each figure counts every match or only the records you read.
-- When `met_search_collections` or `met_list_objects` returns `rows` and `rowsAsOf` (a local Open Access CSV mirror is configured), read `title`, `objectName`, `artistPrefix`, `artistDisplayName`, `artistSuffix`, `artistRole`, `objectDate`, `accessionNumber`, `creditLine`, `GalleryNumber`, and `isPublicDomain` from `rows` without spending `met_get_object` calls. Blank titles (`title: null`, common on Asian Art works) usually mean the export omits a title the live API still carries rather than that the work is untitled, so fetch the record with `met_get_object` when you need the title. Any ID missing from the export (reported in `notice`) or needing images, measurements, constituents, or tags still comes from `met_get_object`.
+- When `met_search_collections` or `met_list_objects` returns `rows` and `rowsAsOf` (a local Open Access CSV mirror is configured), read `title`, `objectName`, `artistPrefix`, `artistDisplayName`, `artistSuffix`, `artistRole`, `objectDate`, `accessionNumber`, `creditLine`, `GalleryNumber`, and `isPublicDomain` from `rows` without spending `met_get_object` calls. Blank titles (`title: null`, common on Asian Art works) usually mean the export omits a title the live API still carries rather than that the work is untitled, so fetch the record with `met_get_object` when you need the title. Because the export lists contributors in cross-reference order rather than the Met's display order, a mirror row carries the first non-excluded contributor and can name a different lead than `met_get_object` on works with several contributors (for example, `345205` leads with editor Lucy Audubon in `rows` and author Robert Williams Buchanan on `met_get_object`); call `met_get_object` when attribution is decisive or a non-maker role such as `Editor` appears. Any ID missing from the export (reported in `notice`) or needing images, measurements, constituents, or tags still comes from `met_get_object`.
 - One met_get_object call fetches up to 20 records, so a full 500-ID page is 25 calls and 500 Met requests. Before starting one, narrow the search or fetch a sample, and tell the user which you did.
 - The one-call-at-a-time rule in the server instructions covers searches too: a breakdown by department is 19 searches, sent one after another.
 
 ### Read the attribution before naming a maker
 
-- A matchField artistOrCulture result is not a list of one person's own works. It includes qualified attributions (437403, "Style of" Rembrandt, for q "Rembrandt") and works matched through their culture alone (240180, with no artist and culture "Greek, Attic", for q "Attic"). Before counting a result as someone's work, read artistPrefix, artistRole, and artistSuffix on each record — or on mirror `rows` when returned — and report any prefix, suffix (such as "(?)"), or non-maker role (such as "Patron" or "Former Attribution") with the name.
+- A matchField artistOrCulture result is not a list of one person's own works. It includes qualified attributions (437403, "Style of" Rembrandt, for q "Rembrandt") and works matched through their culture alone (240180, with no artist and culture "Greek, Attic", for q "Attic"). Before counting a result as someone's work, read artistPrefix, artistRole, and artistSuffix on each record — or on mirror `rows` when returned — and report any prefix, suffix (such as "(?)"), or non-maker role (such as "Patron" or "Former Attribution") with the name. Mirror `rows` pick the first non-excluded contributor in CSV export order, which can differ from `met_get_object`'s lead on multi-contributor works (345205 leads with editor Lucy Audubon in `rows`, author Robert Williams Buchanan on `met_get_object`), so confirm contested or multi-contributor attributions with `met_get_object`.
 - A multi-word artistOrCulture search can match another artist: 12544, by James M. Sommerville, comes back for q "James M. Hart". Read artistDisplayName on each record before naming its maker.
 - It leaves out works where the person is only another constituent (742412, with Rembrandt as sitter; 770799, "After Rembrandt"). For works after, about, or depicting a person, search without matchField and read constituents on the records.
 
