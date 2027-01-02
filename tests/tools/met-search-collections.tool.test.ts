@@ -676,10 +676,15 @@ describe('metSearchCollections', () => {
     expect(description).toContain('accessionNumber on met_get_object');
   });
 
-  it('keeps q required and non-empty — the notes change no schema', () => {
-    expect(() => metSearchCollections.input.parse({})).toThrow();
+  it('allows omitting q at the schema while keeping explicit q non-empty and exactOptional (#86)', () => {
+    expect(metSearchCollections.input.parse({}).q).toBeUndefined();
     expect(() => metSearchCollections.input.parse({ q: '' })).toThrow();
+    expect(() => metSearchCollections.input.parse({ q: undefined })).toThrow();
     expect(metSearchCollections.input.parse({ q: '*' }).q).toBe('*');
+    expect(metSearchCollections.input.shape.q.description).toContain(
+      'Optional when at least one filter',
+    );
+    expect(metSearchCollections.description).toContain('omit q when at least one filter');
   });
 
   it('rejects a second geoLocation value at the input schema, naming the remedy', () => {
@@ -1591,13 +1596,20 @@ describe('metSearchCollections', () => {
       expect(mockSearch).not.toHaveBeenCalled();
     });
 
-    it('rejects a missing q as an InvalidParams envelope naming the field', async () => {
+    it('rejects a missing q without filters as missing_query naming q, "*", and filters (#86)', async () => {
       const result = await call({ limit: 3 });
 
       expect(result.isError).toBe(true);
-      const error = (result.structuredContent as { error: { code: number } }).error;
-      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
-      expect(textOf(result)).toContain('q');
+      const error = (
+        result.structuredContent as {
+          error: { code: number; data: { reason: string; recovery: { hint: string } } };
+        }
+      ).error;
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data.reason).toBe('missing_query');
+      expect(error.data.recovery.hint).toContain('"*"');
+      expect(error.data.recovery.hint).toContain('departmentId');
+      expect(readMarkdownText(contentText(result))).toContain(error.data.recovery.hint);
       expect(mockSearch).not.toHaveBeenCalled();
     });
 
@@ -1622,15 +1634,46 @@ describe('metSearchCollections', () => {
     });
   });
 
+  interface CounterAdd {
+    attributes: unknown;
+    name: string;
+    value: number;
+  }
+
+  /**
+   * Reload `metSearchCollections` and `serverInputOptions` under an optional
+   * `MET_BLANK_FILTERS_AS_UNSET` env value, capturing `createCounter` adds.
+   */
+  async function loadToolWithBlankFilterMode(blankFiltersAsUnset?: string) {
+    vi.resetModules();
+    if (blankFiltersAsUnset !== undefined) {
+      vi.stubEnv('MET_BLANK_FILTERS_AS_UNSET', blankFiltersAsUnset);
+    }
+    const added: CounterAdd[] = [];
+    vi.doMock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>()),
+      createCounter: (name: string) => ({
+        add: (value: number, attributes: unknown) => added.push({ name, value, attributes }),
+      }),
+    }));
+    const { getServerConfig, serverInputOptions } = await import('@/config/server-config.js');
+    const { metSearchCollections: tool } = await import(
+      '@/mcp-server/tools/definitions/met-search-collections.tool.js'
+    );
+    getServerConfig();
+    return {
+      added,
+      tool,
+      call: (args: Record<string, unknown>) =>
+        runToolContract(tool, args as unknown as z.input<typeof tool.input>, {
+          input: serverInputOptions,
+        }),
+    };
+  }
+
   // --- #72: MET_BLANK_FILTERS_AS_UNSET handles form-submitted blanks ---
 
   describe('MET_BLANK_FILTERS_AS_UNSET (#72)', () => {
-    interface CounterAdd {
-      attributes: unknown;
-      name: string;
-      value: number;
-    }
-
     const hitPage = {
       total: 2,
       objectIDs: [101, 102],
@@ -1641,32 +1684,7 @@ describe('metSearchCollections', () => {
       offset: 0,
     };
 
-    async function loadTool(blankFiltersAsUnset?: string) {
-      vi.resetModules();
-      if (blankFiltersAsUnset !== undefined) {
-        vi.stubEnv('MET_BLANK_FILTERS_AS_UNSET', blankFiltersAsUnset);
-      }
-      const added: CounterAdd[] = [];
-      vi.doMock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
-        ...(await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>()),
-        createCounter: (name: string) => ({
-          add: (value: number, attributes: unknown) => added.push({ name, value, attributes }),
-        }),
-      }));
-      const { getServerConfig, serverInputOptions } = await import('@/config/server-config.js');
-      const { metSearchCollections: tool } = await import(
-        '@/mcp-server/tools/definitions/met-search-collections.tool.js'
-      );
-      getServerConfig();
-      return {
-        added,
-        tool,
-        call: (args: Record<string, unknown>) =>
-          runToolContract(tool, args as unknown as z.input<typeof tool.input>, {
-            input: serverInputOptions,
-          }),
-      };
-    }
+    const loadTool = loadToolWithBlankFilterMode;
 
     afterEach(() => {
       vi.doUnmock('@cyanheads/mcp-ts-core/utils');
@@ -1807,7 +1825,7 @@ describe('metSearchCollections', () => {
     });
 
     it.each([undefined, 'false'] as const)(
-      'MET_BLANK_FILTERS_AS_UNSET=%s preserves required q, whitespace, multi-location, unknown matchField rejections, and string_as_array/string_as_option repairs',
+      'MET_BLANK_FILTERS_AS_UNSET=%s preserves non-empty q, whitespace, multi-location, unknown matchField rejections, and string_as_array/string_as_option repairs',
       async (env) => {
         mockSearch.mockResolvedValue(hitPage);
         const { call } = await loadTool(env);
@@ -1854,6 +1872,493 @@ describe('metSearchCollections', () => {
       const toSchema = (t: typeof enabledTool) =>
         JSON.stringify(t.input['~standard'].jsonSchema.input({ target: 'draft-2020-12' }));
       expect(toSchema(enabledTool)).toBe(toSchema(disabledTool));
+    });
+
+    it.each([undefined, 'false'] as const)(
+      'MET_BLANK_FILTERS_AS_UNSET=%s preserves blank/null q rejections with filters and input repairs (characterization)',
+      async (env) => {
+        mockSearch.mockResolvedValue(hitPage);
+        const { added, call } = await loadTool(env);
+
+        for (const args of [
+          { q: '' },
+          { q: '', departmentId: 11 },
+          { query: '', departmentId: 11 },
+          { keyword: '', departmentId: 11 },
+          { q: null, departmentId: 11 },
+        ]) {
+          const result = await call(args);
+          expect(result.isError, JSON.stringify(args)).toBe(true);
+          const err = (
+            result.structuredContent as { error: { code: number; data: { reason: string } } }
+          ).error;
+          expect(err.code, JSON.stringify(args)).toBe(JsonRpcErrorCode.InvalidParams);
+          expect(err.data.reason, JSON.stringify(args)).toBe('invalid_arguments');
+        }
+
+        const wsResult = await call({ q: '   ', departmentId: 11 });
+        expect(wsResult.isError).toBe(true);
+        expect(
+          (wsResult.structuredContent as { error: { code: number; data: { reason: string } } })
+            .error,
+        ).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'invalid_filter' },
+        });
+        expect(mockSearch).not.toHaveBeenCalled();
+        expect(mockGetValidDepartmentIds).not.toHaveBeenCalled();
+        expect(added).toEqual([]);
+
+        // Case-style aliases, representation repairs, and null_as_absent on optional fields.
+        const repaired = await call({
+          Q: 123,
+          department_id: '11',
+          hasImages: 'true',
+          isOnView: 'false',
+          matchField: ' title ',
+          geoLocation: 'France',
+          medium: null,
+          limit: '5',
+          offset: '0',
+        });
+        expect(structuredOf(repaired).effectiveQuery).toBe(
+          'q="123", matchField="title", hasImages=true, isOnView=false, departmentId=11, geoLocation=["France"]',
+        );
+        expect(mockSearch).toHaveBeenCalledWith(
+          expect.objectContaining({
+            q: '123',
+            matchField: 'title',
+            hasImages: true,
+            isOnView: false,
+            departmentId: 11,
+            geoLocation: ['France'],
+            medium: undefined,
+            limit: 5,
+            offset: 0,
+          }),
+          expect.anything(),
+          aDeadline(),
+        );
+      },
+    );
+  });
+
+  // --- #86: filter-only searches without q ---
+
+  describe('filter-only searches without q (#86)', () => {
+    /** Live-captured Met Collection API v1.1 responses (2027-01-01). */
+    const FIXTURE_DEPT11_1600_1700 = {
+      total: 476,
+      objectIDs: [435590, 435596, 435597, 435598, 435624],
+      returned: 5,
+      truncated: true,
+      remaining: 471,
+      nextOffset: 5,
+      offset: 0,
+    };
+    const FIXTURE_DEPT11_HAS_IMAGES_FALSE = {
+      total: 3,
+      objectIDs: [436184, 834145, 899200],
+      returned: 3,
+      truncated: false,
+      remaining: 0,
+      nextOffset: null,
+      offset: 0,
+    };
+    const FIXTURE_DEPT11_IS_ON_VIEW_FALSE = {
+      total: 1528,
+      objectIDs: [189655, 189656, 435570, 435572, 435573],
+      returned: 5,
+      truncated: true,
+      remaining: 1523,
+      nextOffset: 5,
+      offset: 0,
+    };
+    const STAR_COLLECTION_TOTAL = 537_627;
+
+    const MISSING_QUERY_RECOVERY =
+      'Provide q (a keyword, or "*" for the whole collection) or at least one filter (departmentId, medium, geoLocation, dateBegin/dateEnd, hasImages, isHighlight, or isOnView).';
+
+    const loadTool = loadToolWithBlankFilterMode;
+
+    afterEach(() => {
+      vi.doUnmock('@cyanheads/mcp-ts-core/utils');
+      vi.unstubAllEnvs();
+    });
+
+    it('declares missing_query in errors[] with ValidationError and warning severity', () => {
+      const entry = metSearchCollections.errors?.find((e) => e.reason === 'missing_query');
+      expect(entry).toEqual({
+        reason: 'missing_query',
+        code: JsonRpcErrorCode.ValidationError,
+        when: 'q is omitted and no filter other than matchField is set (including after blank optional filters normalize to unset).',
+        recovery: MISSING_QUERY_RECOVERY,
+        severity: 'warning',
+      });
+    });
+
+    it.each([
+      ['departmentId', { departmentId: 11 }, 'q="*", departmentId=11', 1],
+      ['medium', { medium: 'Paintings' }, 'q="*", medium="Paintings"', 0],
+      ['geoLocation', { geoLocation: ['Greece'] }, 'q="*", geoLocation=["Greece"]', 0],
+      [
+        'dateBegin/dateEnd (1600–1700)',
+        { dateBegin: 1600, dateEnd: 1700 },
+        'q="*", dateBegin=1600, dateEnd=1700',
+        0,
+      ],
+      ['dateBegin/dateEnd (0–0)', { dateBegin: 0, dateEnd: 0 }, 'q="*", dateBegin=0, dateEnd=0', 0],
+      ['hasImages: true', { hasImages: true }, 'q="*", hasImages=true', 0],
+      ['hasImages: false', { hasImages: false }, 'q="*", hasImages=false', 0],
+      ['isOnView: true', { isOnView: true }, 'q="*", isOnView=true', 0],
+      ['isOnView: false', { isOnView: false }, 'q="*", isOnView=false', 0],
+      ['isHighlight: true', { isHighlight: true }, 'q="*", isHighlight=true', 0],
+    ] as const)(
+      'omitted q with %s matches explicit q: "*" byte-for-byte with 1 search call',
+      async (_label, filterArgs, expectedEcho, expectedDeptCalls) => {
+        mockSearch.mockResolvedValue(FIXTURE_DEPT11_1600_1700);
+
+        const omitted = await runToolContract(
+          metSearchCollections,
+          filterArgs as z.input<typeof metSearchCollections.input>,
+        );
+        expect(mockSearch).toHaveBeenCalledTimes(1);
+        expect(mockGetValidDepartmentIds).toHaveBeenCalledTimes(expectedDeptCalls);
+        expect(mockSearch).toHaveBeenLastCalledWith(
+          expect.objectContaining({ q: '*', ...filterArgs }),
+          expect.anything(),
+          aDeadline(),
+        );
+
+        const explicit = await runToolContract(metSearchCollections, {
+          q: '*',
+          ...filterArgs,
+        } as z.input<typeof metSearchCollections.input>);
+        expect(mockSearch).toHaveBeenCalledTimes(2);
+        expect(mockGetValidDepartmentIds).toHaveBeenCalledTimes(expectedDeptCalls * 2);
+
+        expect(omitted.isError).toBeFalsy();
+        expect(omitted.structuredContent).toEqual(explicit.structuredContent);
+        expect(omitted.content).toEqual(explicit.content);
+        expect(structuredOf(omitted).effectiveQuery).toBe(expectedEcho);
+        expect(readMarkdownText(contentText(omitted))).toContain(`Query: ${expectedEcho}`);
+      },
+    );
+
+    it.each([
+      [
+        'dept 11 + dates 1600–1700',
+        { departmentId: 11, dateBegin: 1600, dateEnd: 1700, limit: 5 },
+        FIXTURE_DEPT11_1600_1700,
+        'q="*", departmentId=11, dateBegin=1600, dateEnd=1700',
+      ],
+      [
+        'dept 11 + hasImages: false',
+        { departmentId: 11, hasImages: false, limit: 5 },
+        FIXTURE_DEPT11_HAS_IMAGES_FALSE,
+        'q="*", hasImages=false, departmentId=11',
+      ],
+      [
+        'dept 11 + isOnView: false',
+        { departmentId: 11, isOnView: false, limit: 5 },
+        FIXTURE_DEPT11_IS_ON_VIEW_FALSE,
+        'q="*", isOnView=false, departmentId=11',
+      ],
+      [
+        'dept 11 + matchField: title',
+        { departmentId: 11, matchField: 'title', limit: 5 },
+        FIXTURE_DEPT11_1600_1700,
+        'q="*", matchField="title", departmentId=11',
+      ],
+    ] as const)(
+      'omitted q combination (%s) matches explicit q: "*" across both surfaces',
+      async (_label, args, fixture, expectedEcho) => {
+        mockSearch.mockResolvedValue(fixture);
+
+        const omitted = await runToolContract(
+          metSearchCollections,
+          args as z.input<typeof metSearchCollections.input>,
+        );
+        const explicit = await runToolContract(metSearchCollections, { q: '*', ...args } as z.input<
+          typeof metSearchCollections.input
+        >);
+
+        expect(omitted.structuredContent).toEqual(explicit.structuredContent);
+        expect(omitted.content).toEqual(explicit.content);
+        expect(structuredOf(omitted).effectiveQuery).toBe(expectedEcho);
+        expect(structuredOf(omitted).total).toBe(fixture.total);
+        expect(structuredOf(omitted).objectIDs).toEqual(fixture.objectIDs);
+      },
+    );
+
+    it('matches explicit q: "*" on cap reached (10,000 window), limit clamping, offset past end, date clamping, and dept 7/17', async () => {
+      // 1. Over-500 limit + 10,000 window
+      const bigPage = {
+        total: 15_266,
+        objectIDs: Array.from({ length: 500 }, (_, i) => i + 1),
+        returned: 500,
+        truncated: true,
+        remaining: 9_500,
+        nextOffset: 500,
+        offset: 0,
+      };
+      mockSearch.mockResolvedValue(bigPage);
+      const bigOmitted = await runToolContract(metSearchCollections, {
+        medium: 'Paintings',
+        limit: 600,
+      });
+      const bigExplicit = await runToolContract(metSearchCollections, {
+        q: '*',
+        medium: 'Paintings',
+        limit: 600,
+      });
+      expect(bigOmitted.structuredContent).toEqual(bigExplicit.structuredContent);
+      expect(bigOmitted.content).toEqual(bigExplicit.content);
+      expect(structuredOf(bigOmitted).notice).toContain('read with limit 500');
+      expect(structuredOf(bigOmitted).notice).toContain('first 10,000 of 15,266');
+
+      // 2. Offset past the end
+      const pastEnd = {
+        total: 476,
+        objectIDs: [],
+        returned: 0,
+        truncated: false,
+        remaining: 0,
+        nextOffset: null,
+        offset: 500,
+      };
+      mockSearch.mockResolvedValue(pastEnd);
+      const pastOmitted = await runToolContract(metSearchCollections, {
+        departmentId: 11,
+        dateBegin: 1600,
+        dateEnd: 1700,
+        offset: 500,
+      });
+      const pastExplicit = await runToolContract(metSearchCollections, {
+        q: '*',
+        departmentId: 11,
+        dateBegin: 1600,
+        dateEnd: 1700,
+        offset: 500,
+      });
+      expect(pastOmitted.structuredContent).toEqual(pastExplicit.structuredContent);
+      expect(pastOmitted.content).toEqual(pastExplicit.content);
+      expect(contentText(pastOmitted)).toContain('offset beyond result set');
+      expect(mockCountKeywordMatches).not.toHaveBeenCalled();
+
+      // 3. 32-bit date clamping
+      mockSearch.mockResolvedValue(FIXTURE_DEPT11_HAS_IMAGES_FALSE);
+      const clampOmitted = await runToolContract(metSearchCollections, {
+        dateBegin: -3_000_000_000,
+        dateEnd: 3_000_000_000,
+      });
+      const clampExplicit = await runToolContract(metSearchCollections, {
+        q: '*',
+        dateBegin: -3_000_000_000,
+        dateEnd: 3_000_000_000,
+      });
+      expect(clampOmitted.structuredContent).toEqual(clampExplicit.structuredContent);
+      expect(clampOmitted.content).toEqual(clampExplicit.content);
+      expect(structuredOf(clampOmitted).effectiveQuery).toBe(
+        'q="*", dateBegin=-2147483648, dateEnd=2147483647',
+      );
+
+      // 4. Department 7/17 combined-set filtering
+      const combinedPage = {
+        total: 165,
+        objectIDs: [464100, 467638, 464101],
+        returned: 3,
+        truncated: true,
+        remaining: 162,
+        nextOffset: 3,
+        offset: 0,
+      };
+      mockSearch.mockResolvedValue(combinedPage);
+      mockKeepDepartmentMembers.mockResolvedValue([467638]);
+      const dept7Omitted = await runToolContract(metSearchCollections, {
+        departmentId: 7,
+        limit: 3,
+      });
+      const dept7Explicit = await runToolContract(metSearchCollections, {
+        q: '*',
+        departmentId: 7,
+        limit: 3,
+      });
+      expect(dept7Omitted.structuredContent).toEqual(dept7Explicit.structuredContent);
+      expect(dept7Omitted.content).toEqual(dept7Explicit.content);
+      expect(structuredOf(dept7Omitted).objectIDs).toEqual([467638]);
+      expect(structuredOf(dept7Omitted).notice).toContain('departments 7 (The Cloisters)');
+    });
+
+    it('normalizes form-blank sibling filters alongside an active filter when q is omitted', async () => {
+      mockSearch.mockResolvedValue(FIXTURE_DEPT11_1600_1700);
+      const { added, call } = await loadTool();
+
+      const omitted = await call({ departmentId: 11, medium: '', geoLocation: [''] });
+      expect(added).toEqual([
+        {
+          name: 'met.filter.blank_unset',
+          value: 1,
+          attributes: { 'mcp.tool.name': 'met_search_collections' },
+        },
+      ]);
+      const explicit = await call({ q: '*', departmentId: 11, medium: '', geoLocation: [''] });
+
+      expect(omitted.structuredContent).toEqual(explicit.structuredContent);
+      expect(omitted.content).toEqual(explicit.content);
+      expect(structuredOf(omitted).effectiveQuery).toBe('q="*", departmentId=11');
+    });
+
+    it.each([
+      ['empty object', {}],
+      ['paging only', { limit: 10, offset: 5 }],
+      ['matchField: title', { matchField: 'title' }],
+      ['matchField: tags', { matchField: 'tags' }],
+      ['matchField: artistOrCulture', { matchField: 'artistOrCulture' }],
+      ['form-blank medium: ""', { medium: '' }],
+      ['form-blank geoLocation: []', { geoLocation: [] }],
+      ['form-blank geoLocation: [""]', { geoLocation: [''] }],
+      ['form-blank geoLocation: ""', { geoLocation: '' }],
+      ['form-blank matchField: ""', { matchField: '' }],
+      ['all form blanks together', { medium: '', geoLocation: [''], matchField: '' }],
+    ] as const)(
+      'fails missing_query with 0 upstream calls and 0 blank_unset increments for %s',
+      async (_label, args) => {
+        const { added, call } = await loadTool();
+
+        const result = await call(args);
+        expect(result.isError).toBe(true);
+        const error = (
+          result.structuredContent as {
+            error: {
+              code: number;
+              message: string;
+              data: { reason: string; recovery: { hint: string } };
+            };
+          }
+        ).error;
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'missing_query',
+            recovery: { hint: MISSING_QUERY_RECOVERY },
+          },
+        });
+        const rawText = contentText(result);
+        expect(rawText).toContain('`*`');
+        expect(rawText).not.toContain('\\*');
+        const readBack = readMarkdownText(rawText);
+        expect(readBack).toContain(error.message);
+        expect(readBack).toContain(`Recovery: ${MISSING_QUERY_RECOVERY}`);
+        expect(readBack).toContain('reason missing_query');
+        expect(mockSearch).not.toHaveBeenCalled();
+        expect(mockGetValidDepartmentIds).not.toHaveBeenCalled();
+        expect(mockCountKeywordMatches).not.toHaveBeenCalled();
+        expect(added).toEqual([]);
+      },
+    );
+
+    it('preserves error precedence when q is omitted', async () => {
+      const { added, call } = await loadTool();
+      const expectValidationReason = async (
+        invoke: typeof call,
+        cases: readonly Record<string, unknown>[],
+        reason: string,
+      ) => {
+        for (const args of cases) {
+          const res = await invoke(args);
+          expect(res.isError, JSON.stringify(args)).toBe(true);
+          expect(
+            (res.structuredContent as { error: { code: number; data: { reason: string } } }).error,
+            JSON.stringify(args),
+          ).toMatchObject({
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason },
+          });
+        }
+      };
+
+      // 1. invalid_date_range wins over missing_query, blank filters, and invalid_department
+      await expectValidationReason(
+        call,
+        [
+          { dateBegin: 1600 },
+          { dateEnd: 1700 },
+          { dateBegin: 1700, dateEnd: 1600 },
+          { dateBegin: 1600, medium: '' },
+          { dateBegin: 1700, dateEnd: 1600, departmentId: 9999 },
+        ],
+        'invalid_date_range',
+      );
+
+      // 2. invalid_filter wins over missing_query for whitespace-only filters
+      await expectValidationReason(
+        call,
+        [{ medium: '   ' }, { geoLocation: ['   '] }],
+        'invalid_filter',
+      );
+
+      // 3. invalid_department runs after missing_query and before recordBlankFiltersUnset
+      await expectValidationReason(
+        call,
+        [{ departmentId: 9999 }, { departmentId: 9999, medium: '' }],
+        'invalid_department',
+      );
+      expect(added).toEqual([]);
+      expect(mockSearch).not.toHaveBeenCalled();
+
+      // 4. Under MET_BLANK_FILTERS_AS_UNSET=false, form blanks fail invalid_filter (not missing_query)
+      const strict = await loadTool('false');
+      await expectValidationReason(
+        strict.call,
+        [{ medium: '' }, { geoLocation: [] }, { geoLocation: [''] }],
+        'invalid_filter',
+      );
+      expect(strict.added).toEqual([]);
+      expect(mockSearch).not.toHaveBeenCalled();
+    });
+
+    it('matches explicit q: "*" on zero-match filtered searches and calls countKeywordMatches("*")', async () => {
+      mockSearch.mockResolvedValue(emptyPage);
+      mockCountKeywordMatches.mockResolvedValue(STAR_COLLECTION_TOTAL);
+
+      const omitted = await runToolContract(metSearchCollections, { medium: 'Painting' });
+      expect(mockCountKeywordMatches).toHaveBeenCalledExactlyOnceWith(
+        '*',
+        expect.anything(),
+        aDeadline(),
+      );
+      expect(mockCountKeywordMatches.mock.calls[0]?.[2]).toBe(mockSearch.mock.calls[0]?.[2]);
+
+      const explicit = await runToolContract(metSearchCollections, { q: '*', medium: 'Painting' });
+      expect(omitted.structuredContent).toEqual(explicit.structuredContent);
+      expect(omitted.content).toEqual(explicit.content);
+      expect(structuredOf(omitted).effectiveQuery).toBe('q="*", medium="Painting"');
+      expect(structuredOf(omitted).notice).toContain(
+        'The keyword "*" matches 537,627 objects on its own, so the filter removed every match: medium.',
+      );
+    });
+
+    it('drops q from required and preserves minLength: 1 in emitted JSON Schema across both MET_BLANK_FILTERS_AS_UNSET modes', async () => {
+      const { tool: enabledTool } = await loadTool();
+      const { tool: disabledTool } = await loadTool('false');
+      const emitSchema = (t: typeof enabledTool) =>
+        t.input['~standard'].jsonSchema.input({ target: 'draft-2020-12' }) as {
+          properties: Record<string, Record<string, unknown>>;
+          required?: string[];
+        };
+      const enabledSchema = emitSchema(enabledTool);
+      const disabledSchema = emitSchema(disabledTool);
+
+      for (const schema of [enabledSchema, disabledSchema]) {
+        expect(schema.required ?? []).not.toContain('q');
+        expect(schema.properties.q).toMatchObject({
+          type: 'string',
+          minLength: 1,
+          description: expect.stringContaining('Optional when at least one filter'),
+        });
+      }
+      expect(JSON.stringify(enabledSchema)).toBe(JSON.stringify(disabledSchema));
     });
   });
 

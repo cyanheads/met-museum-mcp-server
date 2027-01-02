@@ -47,6 +47,33 @@ function filtersUsed(input: Omit<SearchInput, 'q' | 'limit' | 'offset'>): string
 }
 
 /**
+ * Whether at least one filter that narrows the collection without a keyword is
+ * set (after form-blank optional filters normalize to unset). Uses `!= null` so
+ * `hasImages: false`, `isOnView: false`, and `dateBegin: 0` all count;
+ * `matchField`, `limit`, and `offset` do not (`matchField` has no effect on
+ * `q="*"`).
+ */
+function hasSearchFilter(input: {
+  dateBegin?: number | undefined;
+  departmentId?: number | undefined;
+  geoLocation?: readonly string[] | undefined;
+  hasImages?: boolean | undefined;
+  isHighlight?: true | undefined;
+  isOnView?: boolean | undefined;
+  medium?: string | undefined;
+}): boolean {
+  return (
+    input.hasImages != null ||
+    input.isHighlight != null ||
+    input.isOnView != null ||
+    input.medium != null ||
+    input.departmentId != null ||
+    input.geoLocation != null ||
+    input.dateBegin != null
+  );
+}
+
+/**
  * The zero-match notice, composed from the levers the call used so one retry
  * clears it. `keywordMatches` is the keyword's match count with no filter
  * applied: `0` means the keyword is the problem and no filter is named; a
@@ -128,7 +155,7 @@ function describeQuery({ limit: _limit, offset: _offset, ...applied }: SearchInp
 export const metSearchCollections = tool('met_search_collections', {
   title: 'Search Met Collection',
   description:
-    'Search the Metropolitan Museum of Art collection by keyword and optional filters. Returns the total match count and one page of matching object IDs, which met_get_object resolves to full records. Relevance is keyword-based, not semantic; department and geographic filters narrow results more than a longer query. Paging reaches only the first 10,000 matches of any search, so narrow a larger one with filters. The medium parameter takes one object type as the Met spells it ("Paintings", "Sculpture"), not a material like "Oil on canvas". hasImages also includes copyrighted works; CC0 status is per object, from the isPublicDomain and hasCC0Image fields on met_get_object. isHighlight accepts true only. isOnView restricts results to works currently on display in a Met gallery. When a local Met Open Access mirror is configured, rows and rowsAsOf accompany returned objectIDs with zero extra Met API requests.',
+    'Search the Metropolitan Museum of Art collection by keyword, filters, or both — omit q when at least one filter other than matchField is set (defaults to "*"). Returns the total match count and one page of matching object IDs, which met_get_object resolves to full records. Relevance is keyword-based, not semantic; department and geographic filters narrow results more than a longer query. Paging reaches only the first 10,000 matches of any search, so narrow a larger one with filters. The medium parameter takes one object type as the Met spells it ("Paintings", "Sculpture"), not a material like "Oil on canvas". hasImages also includes copyrighted works; CC0 status is per object, from the isPublicDomain and hasCC0Image fields on met_get_object. isHighlight accepts true only. isOnView restricts results to works currently on display in a Met gallery. When a local Met Open Access mirror is configured, rows and rowsAsOf accompany returned objectIDs with zero extra Met API requests.',
   annotations: { readOnlyHint: true, idempotentHint: true },
   /**
    * `q` is the Met API's own parameter name, kept so the tool reads like the
@@ -141,8 +168,9 @@ export const metSearchCollections = tool('met_search_collections', {
     q: z
       .string()
       .min(1)
+      .exactOptional()
       .describe(
-        'Keyword query, matched across title, artist name, culture, medium, tags, and other text fields; matchField narrows the match to titles, tags, or artists and cultures. Broad terms return large ID sets. "*" matches every object, for a search narrowed by filters alone; paging still reaches only the first 10,000 matches. Use the full accession number, including part letters (e.g., "17.87.3a, b"). A base number can rank nearby numbers ahead of the target. Retry with a known suffix or compare candidates to confirm the match from accessionNumber on met_get_object.',
+        'Keyword query, matched across title, artist name, culture, medium, tags, and other text fields; matchField narrows the match to titles, tags, or artists and cultures. Optional when at least one filter other than matchField is set, defaulting to "*". Broad terms return large ID sets. "*" matches every object, for the whole collection or a search narrowed by filters alone; paging still reaches only the first 10,000 matches. Use the full accession number, including part letters (e.g., "17.87.3a, b"). A base number can rank nearby numbers ahead of the target. Retry with a known suffix or compare candidates to confirm the match from accessionNumber on met_get_object.',
       ),
     matchField: z
       .enum(['title', 'tags', 'artistOrCulture'])
@@ -319,6 +347,14 @@ export const metSearchCollections = tool('met_search_collections', {
       severity: 'warning',
     },
     {
+      reason: 'missing_query',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'q is omitted and no filter other than matchField is set (including after blank optional filters normalize to unset).',
+      recovery:
+        'Provide q (a keyword, or "*" for the whole collection) or at least one filter (departmentId, medium, geoLocation, dateBegin/dateEnd, hasImages, isHighlight, or isOnView).',
+      severity: 'warning',
+    },
+    {
       reason: 'invalid_department',
       code: JsonRpcErrorCode.ValidationError,
       when: 'departmentId is provided but is not one of the Met department IDs.',
@@ -378,14 +414,14 @@ export const metSearchCollections = tool('met_search_collections', {
     }
 
     /**
-     * Validate required `q` and optional `medium` / `geoLocation` filters before
+     * Validate explicit `q` and optional `medium` / `geoLocation` filters before
      * any upstream call. Never forward a blank parameter to Met (which ignores
      * it). Whitespace-only values are always rejected; form blanks (`""`, `[]`,
      * `[""]`) normalize to unset when MET_BLANK_FILTERS_AS_UNSET is on (and
      * reject when off). Ordered after the date-range checks so a request invalid
      * on both counts reports the same fault it reports today.
      */
-    if (input.q.trim() === '') {
+    if (input.q !== undefined && input.q.trim() === '') {
       throw ctx.fail(
         'invalid_filter',
         'q is whitespace-only — it must contain at least one non-whitespace character.',
@@ -394,6 +430,25 @@ export const metSearchCollections = tool('met_search_collections', {
     const resolvedFilters = resolveBlankFilters(input);
     if (!resolvedFilters.ok) {
       throw ctx.fail('invalid_filter', resolvedFilters.message);
+    }
+    if (
+      input.q === undefined &&
+      !hasSearchFilter({
+        hasImages: input.hasImages,
+        isHighlight: input.isHighlight,
+        isOnView: input.isOnView,
+        medium: resolvedFilters.medium,
+        departmentId: input.departmentId,
+        geoLocation: resolvedFilters.geoLocation,
+        dateBegin: input.dateBegin,
+      })
+    ) {
+      throw ctx.fail(
+        'missing_query',
+        'q is required when no filter other than matchField is set.',
+        undefined,
+        { literals: ['*'] },
+      );
     }
 
     // One budget for every request below: the department lookup, the search, the keyword count, and the 7/17 department list.
@@ -419,9 +474,10 @@ export const metSearchCollections = tool('met_search_collections', {
 
     // Upstream reads a larger limit as 500 without saying so: send 500 and disclose the cut.
     const pageLimit = servePageLimit(input.limit, 'met_search_collections');
+    const q = input.q ?? '*';
 
     ctx.log.info('Met search', {
-      q: input.q,
+      q,
       matchField: input.matchField,
       hasImages: input.hasImages,
       departmentId: input.departmentId,
@@ -432,7 +488,7 @@ export const metSearchCollections = tool('met_search_collections', {
 
     // Use one query for the request and its echo. Each bound can cross either end.
     const applied: SearchInput = {
-      q: input.q,
+      q,
       limit: pageLimit,
       offset: input.offset,
       matchField: input.matchField,
@@ -477,7 +533,7 @@ export const metSearchCollections = tool('met_search_collections', {
     if (result.total === 0) {
       const filters = filtersUsed(applied);
       const keywordMatches =
-        filters.length > 0 ? await getMetService().countKeywordMatches(input.q, ctx, deadline) : 0;
+        filters.length > 0 ? await getMetService().countKeywordMatches(q, ctx, deadline) : 0;
       notices.push(zeroMatchNotice(applied, filters, keywordMatches));
     }
 
