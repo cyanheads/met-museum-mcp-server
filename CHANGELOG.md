@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.4](changelog/0.11.x/0.11.4.md) — 2027-01-01 · 🛡️ Security
+
+Optional q for filter-only met_search_collections searches, mirror WAL truncation and fail-closed stale-WAL guard, sanitized client-visible mirror warnings, and Open Access CSV contributor export-order documentation.
+
 ## [0.11.3](changelog/0.11.x/0.11.3.md) — 2026-12-28
 
 Hardened met_get_object URL validation and link delimiting, mirror handle reopen and non-ENOENT stat reporting, schema v2 lead-artist and Asian Art title normalization, and cron time zone docs.
